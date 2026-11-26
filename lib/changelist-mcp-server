@@ -1,0 +1,369 @@
+#!/usr/bin/python3 -I
+"""changelist-mcp-server: MCP server with one tool, move_to_changelist.
+
+Started by the agent provisioner changelist-mcp outside the klod sandbox:
+
+  changelist-mcp-server --port <port> --key-file <file> --project <dir>
+                        --phpstorm-url <url> --parent-pid <pid>
+                        [--refresh-timeout <seconds>]
+
+Serves MCP as streamable HTTP (JSON responses) on 127.0.0.1:<port>/mcp. A
+request needs the header "Authorization: Bearer <key>", where <key> is the
+first line of <key-file>.
+
+move_to_changelist(files, changeListName, createIfMissing?, comment?,
+projectPath?) is a request to put the changes of <files> into a PhpStorm
+changelist of a project. The project is projectPath, an absolute path of a
+project open in PhpStorm, or <project> when projectPath is absent. Before
+it touches a projectPath, the server asks PhpStorm (get_changelists with
+that projectPath) and refuses the request when PhpStorm has no open project
+there. So the only prerequisite for a project is that PhpStorm has it open.
+
+While it handles the request, and at no other time, the server puts the new
+files among <files> under version control (git add), so that PhpStorm can
+move them. A file is added only when all of these hold:
+  - its path is relative to the project;
+  - it is a regular file, not a symbolic link, inside the Git work tree of
+    the project;
+  - Git does not track it;
+  - no ignore rule matches it.
+A tracked file is never added, so the server stages no modification.
+
+PhpStorm reads the Git index again only when its view is refreshed, so after
+git add the server invokes PhpStorm's ChangesView.Refresh action for the
+project and polls get_changelists until every added file is a change in
+some changeset. When that takes longer than --refresh-timeout seconds
+(default 30), the request fails and nothing is moved. Then the server calls
+PhpStorm's move_changes_to_changelist (MCP at <phpstorm-url>) with the same
+arguments and the project as projectPath, reads the changesets back, and
+returns PhpStorm's answer followed by a line that names the added files.
+The request is an error when a requested file is not in the target
+changeset after the move.
+
+The server exits when the process <parent-pid> no longer runs.
+"""
+
+import argparse
+import hmac
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PROTOCOL = "2025-06-18"
+
+TOOL = {
+    "name": "move_to_changelist",
+    "description": (
+        "Moves the changes of the given files into a PhpStorm changelist of "
+        "a project open in PhpStorm: projectPath, or the agent project when "
+        "projectPath is absent. New files (untracked, not ignored) among them "
+        "are put under version control first, as part of this request; "
+        "tracked files are not staged. Use this tool instead of PhpStorm's "
+        "move_changes_to_changelist when the files include new files."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "files": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Project-relative paths of the files whose changes to move",
+            },
+            "changeListName": {"type": "string", "description": "Name of the target changelist"},
+            "createIfMissing": {
+                "type": "boolean",
+                "description": "Whether to create the target changelist when it does not exist (default true)",
+            },
+            "comment": {
+                "type": "string",
+                "description": "Optional description applied when the changelist is created by this call",
+            },
+            "projectPath": {
+                "type": "string",
+                "description": (
+                    "Absolute path of a project open in PhpStorm; files are relative to it. "
+                    "Default: the agent project."
+                ),
+            },
+        },
+        "required": ["files", "changeListName"],
+    },
+}
+
+
+def log(msg):
+    print(f"[{time.strftime('%T')}] changelist-mcp-server: {msg}", file=sys.stderr, flush=True)
+
+
+def git(top, *args):
+    return subprocess.run(["git", "-C", top, *args], capture_output=True, text=True)
+
+
+def add_new_files(project, files):
+    """Runs git add on the new files among <files>. Returns (added, skipped)."""
+    added, skipped = [], []
+    r = git(project, "rev-parse", "--show-toplevel")
+    if r.returncode != 0:
+        return added, [f"{f} (the project is not in a Git repository)" for f in files]
+    top = os.path.realpath(r.stdout.strip())
+    for f in files:
+        if os.path.isabs(f):
+            skipped.append(f"{f} (absolute path)")
+            continue
+        path = os.path.join(project, f)
+        if os.path.islink(path) or not os.path.isfile(path):
+            skipped.append(f"{f} (not a regular file)")
+            continue
+        real = os.path.realpath(path)
+        if not real.startswith(top + os.sep):
+            skipped.append(f"{f} (outside the work tree)")
+            continue
+        if git(top, "ls-files", "--error-unmatch", "--", real).returncode == 0:
+            continue
+        if git(top, "check-ignore", "-q", "--", real).returncode == 0:
+            skipped.append(f"{f} (ignored by Git)")
+            continue
+        r = git(top, "add", "--", real)
+        if r.returncode == 0:
+            added.append(f)
+        else:
+            skipped.append(f"{f} (git add failed: {' '.join(r.stderr.split())})")
+    return added, skipped
+
+
+class PhpStorm:
+    """Minimal MCP client for PhpStorm's streamable HTTP endpoint."""
+
+    def __init__(self, url):
+        self.url = url
+
+    def _post(self, body, session):
+        """Returns (answer, session id). Each call() has its own session, so
+        requests that the server handles in parallel threads do not share one."""
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        if session:
+            headers["mcp-session-id"] = session
+        req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            session = resp.headers.get("mcp-session-id") or session
+            raw = resp.read().decode()
+            if not raw.strip():
+                return None, session
+            if resp.headers.get_content_type() == "text/event-stream":
+                data = [line[5:].strip() for line in raw.splitlines() if line.startswith("data:")]
+                raw = data[-1] if data else ""
+            return (json.loads(raw) if raw else None), session
+
+    def call(self, name, arguments):
+        _, session = self._post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": PROTOCOL, "capabilities": {},
+            "clientInfo": {"name": "changelist-mcp-server", "version": "1"}}}, None)
+        self._post({"jsonrpc": "2.0", "method": "notifications/initialized"}, session)
+        answer, _ = self._post({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                "params": {"name": name, "arguments": arguments}}, session)
+        if not answer or "error" in answer:
+            raise RuntimeError(f"PhpStorm answered {json.dumps(answer)}")
+        return answer["result"]
+
+    def changesets(self, project):
+        """{changeset name: set of project-relative paths} as PhpStorm sees
+        them now. Unversioned files are in no changeset."""
+        result = self.call("get_changelists", {"projectPath": project, "includeFiles": True})
+        text = " ".join(c.get("text", "") for c in result.get("content", []))
+        if result.get("isError"):
+            raise RuntimeError(f"get_changelists failed: {text}")
+        data = json.loads(text)
+        return {cs["name"]: {os.path.normpath(f) for f in cs.get("files", [])}
+                for cs in data.get("changeLists", [])}
+
+
+REFRESH_ACTION = "ChangesView.Refresh"
+PHPSTORM_ERRORS = (urllib.error.URLError, OSError, RuntimeError, ValueError)
+
+
+def wait_until_seen(phpstorm, project, paths, timeout):
+    """Makes PhpStorm re-read the Git status of <project> and waits until
+    every path in <paths> is a change in some changeset. git add writes the
+    index outside PhpStorm, and PhpStorm reads it again only on a refresh;
+    a move before that leaves an added file under Unversioned Files.
+    Returns the paths PhpStorm still does not show after <timeout> seconds."""
+    phpstorm.call("invoke_ide_action", {"actionId": REFRESH_ACTION, "projectPath": project})
+    deadline = time.monotonic() + timeout
+    while True:
+        seen = set().union(*phpstorm.changesets(project).values())
+        missing = [p for p in paths if os.path.normpath(p) not in seen]
+        if not missing or time.monotonic() >= deadline:
+            return missing
+        time.sleep(0.25)
+
+
+def move_to_changelist(project, phpstorm, args, refresh_timeout):
+    files = args.get("files")
+    name = args.get("changeListName")
+    if not isinstance(files, list) or not files or not all(isinstance(f, str) and f for f in files):
+        return tool_error("files must be a non-empty list of paths")
+    if not isinstance(name, str) or not name:
+        return tool_error("changeListName must be a non-empty string")
+    create = args.get("createIfMissing", True)
+    comment = args.get("comment")
+    if not isinstance(create, bool) or (comment is not None and not isinstance(comment, str)):
+        return tool_error("createIfMissing must be a boolean and comment a string")
+
+    requested = args.get("projectPath")
+    if requested is not None:
+        if not isinstance(requested, str) or not os.path.isabs(requested):
+            return tool_error("projectPath must be an absolute path")
+        project = os.path.realpath(requested)
+        if not os.path.isdir(project):
+            return tool_error(f"projectPath {project} is not a directory")
+        # PhpStorm answers get_changelists for a path inside an open project
+        # and returns an error for any other path.
+        try:
+            probe = phpstorm.call("get_changelists", {"projectPath": project})
+        except (urllib.error.URLError, OSError, RuntimeError, ValueError) as e:
+            return tool_error(f"cannot ask PhpStorm whether {project} is open: {e}")
+        if probe.get("isError"):
+            text = " ".join(c.get("text", "") for c in probe.get("content", []))
+            return tool_error(f"projectPath {project} is not open in PhpStorm: {text}")
+
+    added, skipped = add_new_files(project, files)
+    log(f"changelist {name!r}: added {added}, left alone {skipped}")
+    arguments = {"files": files, "changeListName": name, "createIfMissing": create, "projectPath": project}
+    if comment is not None:
+        arguments["comment"] = comment
+    report = []
+    if added:
+        report.append("put under version control: " + ", ".join(added))
+    if skipped:
+        report.append("left alone: " + ", ".join(skipped))
+    tail = f"; {'; '.join(report)}" if report else ""
+
+    if added:
+        try:
+            unseen = wait_until_seen(phpstorm, project, added, refresh_timeout)
+        except PHPSTORM_ERRORS as e:
+            return tool_error(f"cannot make PhpStorm re-read the Git status of {project}: {e}{tail}")
+        if unseen:
+            return tool_error(
+                f"PhpStorm did not show these added files as changes within {refresh_timeout:g} s "
+                f"after {REFRESH_ACTION}, so nothing was moved: {', '.join(unseen)}{tail}")
+
+    try:
+        result = phpstorm.call("move_changes_to_changelist", arguments)
+        after = phpstorm.changesets(project).get(name, set())
+    except PHPSTORM_ERRORS as e:
+        return tool_error(f"PhpStorm's move_changes_to_changelist failed: {e}{tail}")
+    content = list(result.get("content", []))
+    if report:
+        content.append({"type": "text", "text": "changelist-mcp: " + "; ".join(report)})
+    # PhpStorm's answer can list a file as moved before its changeset holds
+    # it, so the changeset is read back.
+    outside = [f for f in files if os.path.normpath(f) not in after]
+    if outside:
+        content.append({"type": "text", "text":
+                        f"changelist-mcp: not in changeset {name!r} after the move: {', '.join(outside)}"})
+    return {"content": content, "isError": bool(result.get("isError")) or bool(outside)}
+
+
+def tool_error(text):
+    return {"content": [{"type": "text", "text": text}], "isError": True}
+
+
+def make_handler(key, project, phpstorm, refresh_timeout):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            pass
+
+        def _send(self, status, body=None):
+            data = json.dumps(body).encode() if body is not None else b""
+            self.send_response(status)
+            if body is not None:
+                self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            self._send(405)
+
+        def do_DELETE(self):
+            self._send(405)
+
+        def do_POST(self):
+            auth = self.headers.get("Authorization", "")
+            if self.path != "/mcp":
+                return self._send(404)
+            if not hmac.compare_digest(auth.encode(), f"Bearer {key}".encode()):
+                return self._send(401)
+            try:
+                msg = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            except ValueError:
+                return self._send(400, {"jsonrpc": "2.0", "id": None,
+                                        "error": {"code": -32700, "message": "parse error"}})
+            if not isinstance(msg, dict):
+                return self._send(400, {"jsonrpc": "2.0", "id": None,
+                                        "error": {"code": -32600, "message": "batches are not supported"}})
+            method, mid = msg.get("method"), msg.get("id")
+            if mid is None:
+                return self._send(202)
+            if method == "initialize":
+                version = (msg.get("params") or {}).get("protocolVersion") or PROTOCOL
+                result = {"protocolVersion": version, "capabilities": {"tools": {}},
+                          "serverInfo": {"name": "changelist-mcp", "version": "1"}}
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": [TOOL]}
+            elif method == "tools/call":
+                params = msg.get("params") or {}
+                if params.get("name") != TOOL["name"]:
+                    return self._send(200, {"jsonrpc": "2.0", "id": mid,
+                                            "error": {"code": -32602, "message": f"unknown tool {params.get('name')}"}})
+                result = move_to_changelist(project, phpstorm, params.get("arguments") or {}, refresh_timeout)
+            else:
+                return self._send(200, {"jsonrpc": "2.0", "id": mid,
+                                        "error": {"code": -32601, "message": f"unknown method {method}"}})
+            self._send(200, {"jsonrpc": "2.0", "id": mid, "result": result})
+
+    return Handler
+
+
+def watch_parent(pid, server):
+    while True:
+        time.sleep(2)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            log(f"process {pid} ended; stopping")
+            server.shutdown()
+            return
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--port", type=int, required=True)
+    p.add_argument("--key-file", required=True)
+    p.add_argument("--project", required=True)
+    p.add_argument("--phpstorm-url", required=True)
+    p.add_argument("--parent-pid", type=int, required=True)
+    p.add_argument("--refresh-timeout", type=float, default=30.0)
+    a = p.parse_args()
+    with open(a.key_file) as fh:
+        key = fh.readline().strip()
+    if len(key) < 32:
+        sys.exit("changelist-mcp-server: the API key is shorter than 32 characters")
+    project = os.path.realpath(a.project)
+    server = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(key, project, PhpStorm(a.phpstorm_url), a.refresh_timeout))
+    threading.Thread(target=watch_parent, args=(a.parent_pid, server), daemon=True).start()
+    log(f"serving http://127.0.0.1:{a.port}/mcp for {project}; PhpStorm at {a.phpstorm_url}")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

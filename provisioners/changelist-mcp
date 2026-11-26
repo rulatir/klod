@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# changelist-mcp --phpstorm-url=<url> -- <command> [args...]
+#
+# agent provisioner. Lets <command> put new files into PhpStorm changelists
+# while the klod sandbox keeps the Git repository read-only (git = read).
+#
+# It starts lib/changelist-mcp-server outside the sandbox, on a free port of
+# 127.0.0.1, behind an API key made for this run. The server's only tool,
+# move_to_changelist, runs git add on the new files of one changelist
+# request and then calls PhpStorm's move_changes_to_changelist. The project
+# is the request's projectPath when PhpStorm has it open, else the current
+# directory's project. Nothing else reaches the git add.
+#
+# It exports to <command>:
+#   AGENT_CHANGELIST_MCP_URL  http://127.0.0.1:<port>/mcp
+#   AGENT_CHANGELIST_MCP_KEY  the server's API key
+# and stops the server when <command> exits. The server also stops when this
+# provisioner's process ends for another reason (--parent-pid).
+#
+# The session reaches the server through the MCP server entry
+# agent-changelist, with this run's URL and key:
+#   {"type": "http", "url": "<url>",
+#    "headers": {"Authorization": "Bearer <key>"}}
+# The provisioner adds it at user scope to the config directory that agent
+# built for this run (AGENT_CLAUDE_CONFIG=built, CLAUDE_CONFIG_DIR); agent
+# builds that directory anew at every start and does not carry provisioner
+# additions back, so the entry exists for this run only. Without a built
+# config the provisioner adds no entry: user scope would then be shared by
+# every project.
+#
+# <url> is required: the address of PhpStorm's MCP server in its HTTP
+# Stream transport, as PhpStorm's Settings | AI | MCP Server | Copy HTTP
+# Stream Config shows it. In .agentrc: changelist-mcp.phpstorm-url = <url>.
+# Per-run files: $XDG_RUNTIME_DIR/agent-provision-changelist-mcp/<pid>/
+# (API key file, server.log), removed on exit.
+
+set -euo pipefail
+
+PHPSTORM_URL=
+
+say() { printf '[%s] changelist-mcp provisioner: %s\n' "$(date +%T)" "$*" >&2; }
+die() { say "ERROR: $*"; exit 1; }
+
+while [[ $# -gt 0 && "$1" != "--" ]]; do
+    case "$1" in
+        --phpstorm-url=*) PHPSTORM_URL=${1#*=} ;;
+        *) die "unknown setting ${1%%=*}" ;;
+    esac
+    shift
+done
+[[ $# -ge 2 && "$1" == "--" ]] \
+    || die "usage: changelist-mcp --phpstorm-url=... -- <command> [args...]"
+shift
+# url_help <problem>: stops with <problem> and the steps that set the URL.
+url_help() {
+    die "$1
+How to set it:
+  1. In PhpStorm open Settings | AI | MCP Server.
+  2. Turn the MCP server on if it is off, and click Apply.
+  3. Click \"Copy HTTP Stream Config\". The clipboard now holds JSON with
+     a \"url\" value, for example http://127.0.0.1:64442/stream.
+  4. Open $PWD/.agentrc in an editor outside the agent sandbox.
+  5. Add this line, with the \"url\" value from step 3:
+       changelist-mcp.phpstorm-url = <url>
+  6. Quit the agent UI and run agent again in $PWD."
+}
+[[ -n $PHPSTORM_URL ]] \
+    || url_help "the setting changelist-mcp.phpstorm-url is missing in $PWD/.agentrc."
+[[ $PHPSTORM_URL =~ ^http://(127\.0\.0\.1|localhost):[0-9]+/ ]] \
+    || url_help "changelist-mcp.phpstorm-url in $PWD/.agentrc is $PHPSTORM_URL; it must be an http URL on 127.0.0.1 or localhost."
+command -v curl >/dev/null || die "curl is not installed"
+command -v jq >/dev/null || die "jq is not installed"
+
+LIB=${AGENT_LIB_DIR:-$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../lib}
+SERVER=$LIB/changelist-mcp-server
+[[ -x $SERVER ]] || die "$SERVER is missing or not executable"
+git -C "$PWD" rev-parse --show-toplevel >/dev/null 2>&1 \
+    || die "$PWD is not in a Git repository"
+
+DIR=${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is unset}/agent-provision-changelist-mcp/$$
+old_umask=$(umask)
+umask 077
+mkdir -p "$DIR"
+KEY=$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 40)
+[[ ${#KEY} -ge 32 ]] || die "could not make an API key"
+printf '%s\n' "$KEY" > "$DIR/api-key"
+printf 'Authorization: Bearer %s\n' "$KEY" > "$DIR/key-header"
+umask "$old_umask"
+
+PORT=$(python3 -c 'import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])') || die "could not find a free port"
+URL="http://127.0.0.1:$PORT/mcp"
+
+server=
+stop() {
+    if [[ -n $server ]]; then
+        kill -TERM -- "-$server" 2>/dev/null || true
+        wait "$server" 2>/dev/null || true
+    fi
+    rm -rf "$DIR"
+}
+trap stop EXIT
+
+say "starting $SERVER on $URL for $PWD; PhpStorm at $PHPSTORM_URL"
+setsid "$SERVER" --port "$PORT" --key-file "$DIR/api-key" --project "$PWD" \
+    --phpstorm-url "$PHPSTORM_URL" --parent-pid "$$" > "$DIR/server.log" 2>&1 &
+server=$!
+
+# problem <text>: reports on stderr and as a startup prompt item. The log is
+# copied out of the run's directory, which is removed on exit.
+problem() {
+    local keep=${XDG_RUNTIME_DIR}/agent-provision-changelist-mcp/last-failure.log
+    cp "$DIR/server.log" "$keep" 2>/dev/null || true
+    say "$1; log: $keep"
+    if [[ -n "${AGENT_STARTUP_PROMPT_DIR:-}" && -d "$AGENT_STARTUP_PROMPT_DIR" ]]; then
+        printf '%s\n' "The changelist MCP server of this session is not available: $1. New files cannot be put into PhpStorm changelists. Tell the user this; the server's log is \`$keep\` (outside the sandbox)." \
+            > "$AGENT_STARTUP_PROMPT_DIR/changelist-mcp.server.md"
+    fi
+}
+
+# Wait until the server answers an MCP initialize request, at most 10 s.
+init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"agent-changelist-mcp","version":"1"}}}'
+code=
+for i in $(seq 1 10); do
+    if ! kill -0 "$server" 2>/dev/null; then
+        problem "the server exited at start"
+        server=
+        break
+    fi
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 -X POST "$URL" \
+        -H @"$DIR/key-header" -H 'Content-Type: application/json' \
+        -H 'Accept: application/json, text/event-stream' -d "$init" 2>/dev/null) || code=
+    [[ $code == 200 ]] && break
+    sleep 1
+done
+if [[ $code == 200 ]]; then
+    say "the server answers on $URL"
+elif [[ -n $server ]]; then
+    problem "the server did not answer an initialize request within 10 s (last HTTP status: ${code:-none})"
+fi
+
+ENTRY_NAME=agent-changelist
+ENTRY=$(jq -nc --arg url "$URL" --arg auth "Bearer $KEY" \
+    '{type: "http", url: $url, headers: {Authorization: $auth}}')
+if [[ "${AGENT_CLAUDE_CONFIG:-}" != built || -z "${CLAUDE_CONFIG_DIR:-}" ]]; then
+    problem "agent built no per-project Claude Code config for this run, so the MCP server entry $ENTRY_NAME is not added"
+elif ! command -v claude >/dev/null 2>&1; then
+    problem "claude is not on PATH, so the MCP server entry $ENTRY_NAME is not added"
+elif claude mcp add-json --scope user "$ENTRY_NAME" "$ENTRY" > "$DIR/register.log" 2>&1; then
+    say "added the MCP server entry $ENTRY_NAME to $CLAUDE_CONFIG_DIR"
+else
+    problem "could not add the MCP server entry $ENTRY_NAME: $(head -n 1 "$DIR/register.log")"
+fi
+
+status=0
+AGENT_CHANGELIST_MCP_URL=$URL AGENT_CHANGELIST_MCP_KEY=$KEY "$@" || status=$?
+exit "$status"

@@ -1,0 +1,80 @@
+#!/bin/bash
+# PreToolUse hook for the PhpStorm tool
+# mcp__phpstorm__move_changes_to_changelist.
+#
+# PhpStorm puts a file into a changelist only when Git has the file. This
+# hook runs `git add` on the new files among the files that the tool call
+# names, before the tool runs. The agent has no permission to run `git add`;
+# a call of the changelist tool is the only event that makes this hook run.
+#
+# A file is added only when all of these hold:
+#   - the hook event is PreToolUse and the tool is the one named above;
+#   - the path, relative to the project directory, resolves to a regular
+#     file, not a symbolic link, inside the Git work tree of that directory;
+#   - Git does not track the file;
+#   - no ignore rule matches the file.
+# A tracked file is never added, so the hook stages no modification.
+#
+# The hook writes no permission decision and exits 0 in every case, so it
+# neither allows nor blocks the tool call.
+#
+# In a sandbox started with --git-read-only, git add needs the right
+# git-write: .agentrc line
+#   exec-grant = hooks/changelist-add-new-files git-write
+#
+# Register it in a project's .claude/settings.local.json:
+#   "PreToolUse": [{
+#     "matcher": "mcp__phpstorm__move_changes_to_changelist",
+#     "hooks": [{"type": "command",
+#                "command": "/home/rulatir/projects/klod/hooks/changelist-add-new-files"}]
+#   }]
+
+TOOL="mcp__phpstorm__move_changes_to_changelist"
+# Seconds to wait after an add, so that PhpStorm reads the changed index
+# before the tool runs.
+SETTLE=2
+
+input="$(cat)"
+[[ "$(jq -r '.hook_event_name // empty' <<<"$input" 2>/dev/null)" == "PreToolUse" ]] || exit 0
+[[ "$(jq -r '.tool_name // empty' <<<"$input" 2>/dev/null)" == "$TOOL" ]] || exit 0
+
+base="${CLAUDE_PROJECT_DIR:-$(jq -r '.cwd // empty' <<<"$input")}"
+[[ -n "$base" && -d "$base" ]] || exit 0
+top="$(git -C "$base" rev-parse --show-toplevel 2>/dev/null)" || exit 0
+top="$(realpath -e "$top")" || exit 0
+
+added=()
+skipped=()
+while IFS= read -r -d '' file; do
+    [[ -n "$file" ]] || continue
+    if [[ "$file" == /* ]]; then
+        skipped+=("$file (absolute path)"); continue
+    fi
+    path="$base/$file"
+    if [[ -L "$path" || ! -f "$path" ]]; then
+        skipped+=("$file (not a regular file)"); continue
+    fi
+    real="$(realpath -e "$path")" || { skipped+=("$file (unresolvable)"); continue; }
+    if [[ "$real" != "$top"/* ]]; then
+        skipped+=("$file (outside the work tree)"); continue
+    fi
+    # Tracked: nothing to do, and nothing to report.
+    git -C "$top" ls-files --error-unmatch -- "$real" >/dev/null 2>&1 && continue
+    if git -C "$top" check-ignore -q -- "$real"; then
+        skipped+=("$file (ignored by Git)"); continue
+    fi
+    if git -C "$top" add -- "$real" 2>/dev/null; then
+        added+=("$file")
+    else
+        skipped+=("$file (git add failed)")
+    fi
+done < <(jq -j '.tool_input.files // [] | .[] | strings | ., "\u0000"' <<<"$input" 2>/dev/null)
+
+(( ${#added[@]} )) && sleep "$SETTLE"
+(( ${#added[@]} + ${#skipped[@]} )) || exit 0
+
+msg="changelist-add-new-files:"
+(( ${#added[@]} )) && msg+=" put under version control: $(printf '%s, ' "${added[@]}" | sed 's/, $//')."
+(( ${#skipped[@]} )) && msg+=" left alone: $(printf '%s, ' "${skipped[@]}" | sed 's/, $//')."
+jq -n --arg m "$msg" '{hookSpecificOutput: {hookEventName: "PreToolUse", additionalContext: $m}}'
+exit 0
