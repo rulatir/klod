@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# phorge --url=<base url> --token=<conduit api token> -- <command> [args...]
+#
+# agent provisioner. Runs <command> with access to a Phorge install's Conduit
+# API. --url is the install's base URL. --token is one Conduit API token.
+# In .agentrc these are the settings `phorge.url` and `phorge.token`; agent
+# passes them to this provisioner as arguments.
+#
+# The provisioner writes the token to a file in a directory per run under
+# $XDG_RUNTIME_DIR/agent-provision-phorge and exports two variables to
+# <command>:
+#   PHORGE_URL                 the base URL, without a trailing slash
+#   PHORGE_CONDUIT_TOKEN_FILE  the path of the token file
+# When <command> exits, the provisioner deletes the directory and exits with
+# the command's status. <command> and its children get the token as that
+# file only: it is not in their environment or arguments.
+#
+# Example call of the API from <command>:
+#   curl -s "$PHORGE_URL/api/user.whoami" \
+#     --data-urlencode "api.token@$PHORGE_CONDUIT_TOKEN_FILE"
+
+set -euo pipefail
+
+URL=
+TOKEN=
+
+say() { printf '[%s] phorge provisioner: %s\n' "$(date +%T)" "$*" >&2; }
+die() { say "ERROR: $*"; exit 1; }
+
+while [[ $# -gt 0 && "$1" != "--" ]]; do
+    case "$1" in
+        --url=*) URL=${1#*=} ;;
+        --token=*) TOKEN=${1#*=} ;;
+        # The setting's name only: its value may be a token.
+        *) die "unknown setting ${1%%=*}" ;;
+    esac
+    shift
+done
+[[ $# -ge 2 && "$1" == "--" ]] \
+    || die "usage: phorge --url=... --token=... -- <command> [args...]"
+shift
+[[ -n $URL ]] || die "url is required"
+[[ -n $TOKEN ]] || die "token is required"
+[[ $URL =~ ^https?://[^/]+ ]] || die "url must start with http:// or https://"
+[[ $TOKEN =~ ^[A-Za-z0-9_-]+$ ]] || die "token has characters outside A-Z a-z 0-9 _ -"
+
+# One directory per run, so that concurrent agents keep separate files.
+BASE_DIR=${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is unset}/agent-provision-phorge
+DIR=$BASE_DIR/$$
+umask 077
+mkdir -p "$DIR"
+trap 'rm -rf "$DIR"' EXIT
+
+# The file holds the token without a final newline, so that curl's
+# "name@file" form sends the token alone. printf is a shell builtin: the
+# token is in no new process's arguments.
+printf '%s' "$TOKEN" > "$DIR/conduit-token"
+unset TOKEN
+
+status=0
+PHORGE_URL=${URL%/} PHORGE_CONDUIT_TOKEN_FILE=$DIR/conduit-token \
+    "$@" || status=$?
+exit "$status"
