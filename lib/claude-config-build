@@ -1,0 +1,325 @@
+#!/usr/bin/python3 -I
+"""claude-config-build: per-project Claude Code config directory for agent.
+
+    claude-config-build prepare --shared S --overrides O --built B
+    claude-config-build record  --built B -- <command> [args...]
+
+Inputs: S, the shared config directory (default input: ~/.claude), and O,
+the project's overrides, a tree with the same layout. Output: B, the
+directory that the run uses as CLAUDE_CONFIG_DIR. B.as-built records B as it
+stood when the command started.
+
+prepare:
+  1. Stops when a process runs with CLAUDE_CONFIG_DIR=B.
+  2. Carry-back: when B.as-built exists, the difference between B and
+     B.as-built is written into O (see "Diff"), then B.as-built is removed.
+     A run that ended without its carry-back is carried back here.
+  3. Migration: when O does not exist, creates it with the default links
+     (DEFAULT_LINKS): each names an entry of S, so data that the projects
+     share today stays shared.
+  4. Build: removes B (a symbolic link at B is removed, never followed) and
+     builds it from S with O applied:
+       - a symbolic link is copied as a link, so its target stays shared;
+       - an entry of O replaces the entry of S at the same path, except
+         that a .json file of O is merged into the .json file of S key by
+         key (objects recursively, the value of O winning);
+       - a tombstone in O (a symbolic link whose target is TOMBSTONE, or
+         the JSON value {TOMBSTONE_KEY: true}) removes that path or key.
+
+record: copies B to B.as-built (links as links), then runs <command>. agent
+puts it after the provisioners, so their additions to B are part of the
+record and are not carried back.
+
+Diff (B against B.as-built), written into O:
+  - a path that exists only in B: copied into O;
+  - a path that exists only in B.as-built: a tombstone in O;
+  - a symbolic link that changed: the new link in O;
+  - a .json file that changed: a structured diff by key path; each added or
+    changed key's value, and a tombstone for each removed key, is merged
+    into O's file at that path;
+  - another file that changed: copied into O whole.
+Carry-back writes only O, also when the changed value came from S.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import sys
+
+TOMBSTONE = "agent:deleted"
+TOMBSTONE_KEY = "__agent_deleted__"
+# Data that every project shares today; links created on migration.
+DEFAULT_LINKS = ["projects", "plugins", "file-history", "history.jsonl", ".credentials.json"]
+
+
+def die(msg, code=2):
+    print(f"claude-config-build: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def is_tombstone_link(path):
+    return os.path.islink(path) and os.readlink(path) == TOMBSTONE
+
+
+def is_tombstone_value(v):
+    return isinstance(v, dict) and v == {TOMBSTONE_KEY: True}
+
+
+def read_json(path):
+    with open(path) as fh:
+        return json.load(fh)
+
+
+def write_json(path, value):
+    tmp = path + ".agent-tmp"
+    with open(tmp, "w") as fh:
+        json.dump(value, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def merge(base, over):
+    """Applies over to base: objects key by key, tombstones remove keys."""
+    if isinstance(base, dict) and isinstance(over, dict) and not is_tombstone_value(over):
+        out = dict(base)
+        for k, v in over.items():
+            if is_tombstone_value(v):
+                out.pop(k, None)
+            elif k in out:
+                out[k] = merge(out[k], v)
+            else:
+                out[k] = strip_tombstones(v)
+        return out
+    return strip_tombstones(over)
+
+
+def strip_tombstones(v):
+    if isinstance(v, dict):
+        return {k: strip_tombstones(x) for k, x in v.items() if not is_tombstone_value(x)}
+    return v
+
+
+def json_diff(old, new):
+    """Patch that turns old into new: changed keys, tombstones for removed."""
+    if isinstance(old, dict) and isinstance(new, dict):
+        patch = {}
+        for k in new:
+            if k not in old:
+                patch[k] = new[k]
+            elif old[k] != new[k]:
+                patch[k] = json_diff(old[k], new[k])
+        for k in old:
+            if k not in new:
+                patch[k] = {TOMBSTONE_KEY: True}
+        return patch
+    return new
+
+
+def remove(path):
+    if os.path.islink(path) or os.path.isfile(path):
+        os.unlink(path)
+    elif os.path.isdir(path):
+        shutil.rmtree(path)
+
+
+def copy_entry(src, dst):
+    """Copies src to dst; links stay links, directories are copied whole."""
+    if os.path.islink(src):
+        os.symlink(os.readlink(src), dst)
+    elif os.path.isdir(src):
+        shutil.copytree(src, dst, symlinks=True)
+    else:
+        shutil.copy2(src, dst)
+
+
+def overlay(over_dir, out_dir):
+    """Applies the overrides tree over_dir onto out_dir."""
+    for name in sorted(os.listdir(over_dir)):
+        o = os.path.join(over_dir, name)
+        t = os.path.join(out_dir, name)
+        if is_tombstone_link(o):
+            remove(t)
+        elif os.path.islink(o):
+            remove(t)
+            os.symlink(os.readlink(o), t)
+        elif os.path.isdir(o):
+            if os.path.isdir(t) and not os.path.islink(t):
+                overlay(o, t)
+            else:
+                remove(t)
+                os.mkdir(t)
+                overlay(o, t)
+        elif name.endswith(".json") and os.path.isfile(t) and not os.path.islink(t):
+            try:
+                write_json(t, merge(read_json(t), read_json(o)))
+            except ValueError:
+                remove(t)
+                shutil.copy2(o, t)
+        else:
+            remove(t)
+            shutil.copy2(o, t)
+
+
+def replace_entry(src, dst_dir, dst):
+    os.makedirs(dst_dir, exist_ok=True)
+    remove(dst)
+    copy_entry(src, dst)
+
+
+def carry_back(built, as_built, over):
+    """Writes the difference between built and as_built into over; returns
+    the number of paths written."""
+    count = 0
+    names = set(os.listdir(built)) | set(os.listdir(as_built))
+    for name in sorted(names):
+        b = os.path.join(built, name)
+        a = os.path.join(as_built, name)
+        o = os.path.join(over, name)
+        b_exists = os.path.lexists(b)
+        a_exists = os.path.lexists(a)
+        if b_exists and not a_exists:
+            replace_entry(b, over, o)
+            count += 1
+        elif a_exists and not b_exists:
+            os.makedirs(over, exist_ok=True)
+            remove(o)
+            os.symlink(TOMBSTONE, o)
+            count += 1
+        elif os.path.islink(b) or os.path.islink(a):
+            if not (os.path.islink(b) and os.path.islink(a) and os.readlink(b) == os.readlink(a)):
+                replace_entry(b, over, o)
+                count += 1
+        elif os.path.isdir(b) and os.path.isdir(a):
+            count += carry_back(b, a, o)
+        elif os.path.isdir(b) != os.path.isdir(a):
+            replace_entry(b, over, o)
+            count += 1
+        elif name.endswith(".json"):
+            try:
+                new, old = read_json(b), read_json(a)
+            except ValueError:
+                new = old = None
+            if new is None:
+                if not same_file(a, b):
+                    replace_entry(b, over, o)
+                    count += 1
+            elif new != old:
+                patch = json_diff(old, new)
+                os.makedirs(over, exist_ok=True)
+                if os.path.isfile(o) and not os.path.islink(o):
+                    try:
+                        cur = read_json(o)
+                    except ValueError:
+                        cur = {}
+                    write_json(o, merge_patch(cur, patch))
+                else:
+                    remove(o)
+                    write_json(o, patch)
+                count += 1
+        elif not same_file(a, b):
+            replace_entry(b, over, o)
+            count += 1
+    return count
+
+
+def merge_patch(cur, patch):
+    """Merges a patch into an overrides value, keeping tombstones."""
+    if isinstance(cur, dict) and isinstance(patch, dict) and not is_tombstone_value(patch) \
+            and not is_tombstone_value(cur):
+        out = dict(cur)
+        for k, v in patch.items():
+            out[k] = merge_patch(out[k], v) if k in out else v
+        return out
+    return patch
+
+
+def same_file(a, b):
+    if os.path.getsize(a) != os.path.getsize(b):
+        return False
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        while True:
+            x, y = fa.read(1 << 16), fb.read(1 << 16)
+            if x != y:
+                return False
+            if not x:
+                return True
+
+
+def users_of(built):
+    """PIDs of processes of this user that run with CLAUDE_CONFIG_DIR=built."""
+    want = b"CLAUDE_CONFIG_DIR=" + os.fsencode(built)
+    pids = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as fh:
+                if want in fh.read().split(b"\0"):
+                    pids.append(int(pid))
+        except OSError:
+            continue
+    return pids
+
+
+def prepare(shared, over, built):
+    pids = users_of(built)
+    if pids:
+        die(f"processes still run with CLAUDE_CONFIG_DIR={built}: {pids}", 4)
+    as_built = built + ".as-built"
+    if os.path.isdir(as_built) and not os.path.islink(as_built) \
+            and os.path.isdir(built) and not os.path.islink(built):
+        os.makedirs(over, exist_ok=True)
+        n = carry_back(built, as_built, over)
+        shutil.rmtree(as_built)
+        if n:
+            print(f"agent: carried {n} change(s) of the last run back into {over}", file=sys.stderr)
+    elif os.path.lexists(as_built):
+        remove(as_built)
+    if not os.path.lexists(over):
+        os.makedirs(over)
+        for name in DEFAULT_LINKS:
+            os.symlink(os.path.join(shared, name), os.path.join(over, name))
+        print(f"agent: created {over} with links to {shared} for "
+              f"{', '.join(DEFAULT_LINKS)}", file=sys.stderr)
+    remove(built)
+    os.mkdir(built, 0o700)
+    if os.path.isdir(shared):
+        for name in sorted(os.listdir(shared)):
+            o = os.path.join(over, name)
+            if os.path.lexists(o) and (os.path.islink(o) or not os.path.isdir(o)) \
+                    and not name.endswith(".json"):
+                continue  # replaced by the override; no need to copy it first
+            copy_entry(os.path.join(shared, name), os.path.join(built, name))
+    overlay(over, built)
+
+
+def record(built, command):
+    as_built = built + ".as-built"
+    remove(as_built)
+    shutil.copytree(built, as_built, symlinks=True)
+    os.execvp(command[0], command)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest="cmd", required=True)
+    pp = sub.add_parser("prepare")
+    pp.add_argument("--shared", required=True)
+    pp.add_argument("--overrides", required=True)
+    pp.add_argument("--built", required=True)
+    pr = sub.add_parser("record")
+    pr.add_argument("--built", required=True)
+    pr.add_argument("command", nargs=argparse.REMAINDER)
+    a = p.parse_args()
+    if a.cmd == "prepare":
+        prepare(os.path.abspath(a.shared), os.path.abspath(a.overrides), os.path.abspath(a.built))
+    else:
+        cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
+        if not cmd:
+            die("record needs -- <command>")
+        record(os.path.abspath(a.built), cmd)
+
+
+if __name__ == "__main__":
+    main()

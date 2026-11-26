@@ -1,0 +1,50 @@
+#!/bin/bash
+# SessionStart hook: hands the startup prompt of this agent run to the
+# session. The items are the *.md files in $AGENT_STARTUP_PROMPT_DIR, which
+# agent creates and its provisioners fill (notes/agent-plan.md, "Startup
+# prompt"). The hook joins them into one text, in the order of
+# $AGENT_PROVISION, and returns it as additionalContext; systemMessage shows
+# the user which provisioners added an item. With no item, or outside an
+# agent run, it prints nothing.
+#
+# Each item is followed by its file's path: deleting the file removes the
+# item from every later session start of the run.
+#
+# Register it in a project's .claude/settings.local.json, like
+# hooks/check-config-dir.
+
+cat > /dev/null
+dir="${AGENT_STARTUP_PROMPT_DIR:-}"
+[[ -n "$dir" && -d "$dir" ]] || exit 0
+
+shopt -s nullglob
+files=()
+for p in ${AGENT_PROVISION:-}; do
+  for f in "$dir/$p.md" "$dir/$p".*.md; do
+    [[ -f "$f" ]] && files+=("$f")
+  done
+done
+# Files that match no listed provisioner come last, by name.
+for f in "$dir"/*.md; do
+  seen=no
+  for g in "${files[@]}"; do [[ "$g" == "$f" ]] && seen=yes; done
+  [[ $seen == yes ]] || files+=("$f")
+done
+total=${#files[@]}
+(( total > 0 )) || exit 0
+
+text="Startup prompt from \`agent\`: $total item(s) from its provisioners. In your first reply, act on every item. When an item is resolved, delete its file; the item is then no longer reported."
+names=()
+n=0
+for f in "${files[@]}"; do
+  n=$((n + 1))
+  name="${f##*/}"
+  name="${name%.md}"
+  names+=("$name")
+  text+=$'\n\n'"## Item $n of $total: $name"$'\n'"File: $f"$'\n\n'"$(cat -- "$f")"
+done
+
+jq -n --arg t "$text" --arg m "agent startup prompt: $total item(s) (${names[*]})" '{
+  systemMessage: $m,
+  hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $t}
+}'

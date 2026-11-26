@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# gh -- <command> [args...]
+#
+# agent provisioner. Runs <command> with GH_TOKEN set to this project's
+# GitHub token, which is where the GitHub CLI (gh) reads it, and with
+# GH_CONFIG_DIR set to an empty directory of this run. What the command may
+# do on GitHub is set by the token's permissions: a fine-grained personal
+# access token with read-only permissions gives read-only access. The
+# command holds the token.
+#
+# The token is the file $AGENT_SECRETS_DIR/gh.token (lib/agent-secret). When
+# the file does not exist, the provisioner asks for the token on the
+# terminal and writes the file. It has no settings.
+#
+# Before it starts <command>, the provisioner makes one GitHub API request
+# with the token (lib/github-token-check). When GitHub refuses the token and
+# there is a terminal, it asks for a new token and checks again. When the
+# token expires within 7 days, has expired or is refused, it adds an item to
+# agent's startup prompt ($AGENT_STARTUP_PROMPT_DIR/gh.md) that asks the AI
+# agent to instruct the user how to replace the token. The item never holds
+# the token. <command> runs in every case.
+
+set -euo pipefail
+
+say() { printf '[%s] gh provisioner: %s\n' "$(date +%T)" "$*" >&2; }
+die() { say "ERROR: $*"; exit 1; }
+
+while [[ $# -gt 0 && "$1" != "--" ]]; do
+    # The setting's name only: its value may be a token.
+    die "unknown setting ${1%%=*}"
+done
+[[ $# -ge 2 && "$1" == "--" ]] || die "usage: gh -- <command> [args...]"
+shift
+
+LIB=${AGENT_LIB_DIR:-$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../lib}
+source "$LIB/agent-secret"
+source "$LIB/github-token-check"
+
+agent_secret_read gh.token "the GitHub token for gh"
+github_token_check "$AGENT_SECRET"
+if [[ $GITHUB_TOKEN_STATE == refused ]] && { : < /dev/tty; } 2>/dev/null; then
+    agent_secret_replace gh.token "a new GitHub token for gh" "GitHub refuses the stored token (HTTP 401)"
+    github_token_check "$AGENT_SECRET"
+fi
+github_token_item gh '`gh`' "$(agent_secret_file gh.token)" \
+    "Settings | Developer settings | Personal access tokens"
+
+# gh stops when it cannot read its configuration directory, so the command
+# gets an empty one of its own.
+CONFIG_DIR=
+if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    CONFIG_DIR=$XDG_RUNTIME_DIR/agent-provision-gh/$$/config
+    mkdir -p -m 700 "$CONFIG_DIR"
+    trap 'rm -rf "$(dirname "$CONFIG_DIR")"' EXIT
+fi
+
+status=0
+if [[ -n $CONFIG_DIR ]]; then
+    GH_TOKEN=$AGENT_SECRET GH_CONFIG_DIR=$CONFIG_DIR "$@" || status=$?
+else
+    GH_TOKEN=$AGENT_SECRET "$@" || status=$?
+fi
+exit "$status"

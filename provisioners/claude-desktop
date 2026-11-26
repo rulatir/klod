@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# claude-desktop -- <command> [args...]
+#
+# agent provisioner for claude-desktop. It runs <command> with
+# CLAUDE_CONFIG_DIR set to ~/.claude, so Claude Code in claude-desktop
+# sessions reads the transcripts, memory and settings that the claude CLI in
+# a terminal reads. The variable must be set: when it is empty, the
+# claude-desktop launcher sets it to ~/.claude-<profile>.
+# Design: notes/agent-plan.md, "Continuity with ~/.claude".
+#
+# Migration: the first design set CLAUDE_CONFIG_DIR to
+# $AGENT_PROFILE_DIR/claude-code. When that path is a directory,
+# lib/claude-config-merge merges it into ~/.claude and replaces it with a
+# link to ~/.claude. Its .claude.json goes to ~/.claude/.claude.json, the
+# file Claude Code reads with CLAUDE_CONFIG_DIR=~/.claude; the terminal
+# claude reads ~/.claude.json, which migration does not change. The provisioner stops while a
+# process runs with CLAUDE_CONFIG_DIR set to that directory. A file that a
+# process has open is deferred to a later run.
+#
+# Copies that lose a merge go to $AGENT_PROFILE_DIR/migration-set-aside/<UTC
+# time>; the report goes to $AGENT_PROFILE_DIR/migration-<UTC time>.log.
+#
+# When agent built a per-project config (AGENT_CLAUDE_CONFIG=built), the
+# provisioner keeps agent's CLAUDE_CONFIG_DIR and migrates nothing.
+
+set -euo pipefail
+
+say() { printf '[%s] claude-desktop provisioner: %s\n' "$(date +%T)" "$*" >&2; }
+die() { say "ERROR: $*"; exit 1; }
+
+MERGE="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../lib/claude-config-merge"
+REPAIR="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../lib/repair-2026-11-10"
+SEED="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../lib/claude-json-seed"
+
+[[ $# -ge 1 && "$1" != "--" ]] && die "unknown setting $1"
+[[ $# -ge 2 && "$1" == "--" ]] || die "usage: claude-desktop -- <command> [args...]"
+shift
+: "${AGENT_PROFILE_DIR:?claude-desktop provisioner: AGENT_PROFILE_DIR is unset; run it through agent}"
+
+profile_cfg="$AGENT_PROFILE_DIR/claude-code"
+pending=no
+[[ -d "$profile_cfg" && ! -L "$profile_cfg" ]] && pending=yes
+
+if [[ "${AGENT_CLAUDE_CONFIG:-}" == built ]]; then
+    # agent built a per-project config directory for this run
+    # (notes/agent-plan.md, "Per-project Claude Code config"); it is not a
+    # first-design directory to migrate.
+    say "using the per-project config $CLAUDE_CONFIG_DIR that agent built"
+elif [[ -n "${CLAUDE_CONFIG_DIR:-}" ]]; then
+    say "WARNING: CLAUDE_CONFIG_DIR is set to $CLAUDE_CONFIG_DIR; sessions do not use ~/.claude"
+    if [[ "$pending" == yes ]]; then
+        say "WARNING: $profile_cfg is not migrated while CLAUDE_CONFIG_DIR is set"
+    fi
+elif [[ "$pending" == yes ]]; then
+    STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+    LOG="$AGENT_PROFILE_DIR/migration-$STAMP.log"
+    # One migration at a time per profile; the lock is closed before the
+    # command starts.
+    exec 9> "$AGENT_PROFILE_DIR/migration.lock"
+    flock -n 9 || die "another agent run is migrating $profile_cfg"
+    say "migrating $profile_cfg into ~/.claude; report: $LOG"
+    status=0
+    "$MERGE" --src "$profile_cfg" --dst "$HOME/.claude" \
+        --global-config "$HOME/.claude/.claude.json" \
+        --set-aside "$AGENT_PROFILE_DIR/migration-set-aside/$STAMP" \
+        --log "$LOG" || status=$?
+    exec 9>&-
+    case "$status" in
+        0) say "migrated; $profile_cfg is now a link to ~/.claude" ;;
+        3) say "WARNING: open files deferred; a later run finishes the migration. See $LOG" ;;
+        4) die "processes still run with CLAUDE_CONFIG_DIR=$profile_cfg; quit claude-desktop and run again" ;;
+        *) die "migration stopped (status $status); $profile_cfg is still a directory. See $LOG" ;;
+    esac
+fi
+
+if [[ -z "${CLAUDE_CONFIG_DIR:-}" ]]; then
+    # One-off: repairs what the 2026-11-10 start without CLAUDE_CONFIG_DIR
+    # changed. It does nothing after it finishes once.
+    "$REPAIR" --profile-dir "$AGENT_PROFILE_DIR" --merge "$MERGE" -- "$@" \
+        || say "WARNING: lib/repair-2026-11-10 exited with status $?"
+    # Terminal claude sessions write ~/.claude.json; claude-desktop sessions
+    # read ~/.claude/.claude.json. Each run adds the keys the second lacks.
+    "$SEED" --from "$HOME/.claude.json" --into "$HOME/.claude/.claude.json" \
+        || say "WARNING: lib/claude-json-seed exited with status $?"
+    export CLAUDE_CONFIG_DIR="$HOME/.claude"
+fi
+
+status=0
+"$@" || status=$?
+exit "$status"

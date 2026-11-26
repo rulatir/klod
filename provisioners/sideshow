@@ -1,0 +1,278 @@
+#!/usr/bin/env bash
+# sideshow [--data_dir=<dir>] [--image=<image>] [--plain_port=<port>]
+#          -- <command> [args...]
+#
+# agent provisioner for the sideshow plugin (sideshow@sideshow).
+#
+# Runs <command> with a sideshow server available and SIDESHOW_URL and
+# AGENT_SIDESHOW_URL set to it, and stops what it started when <command>
+# exits. A watcher process does the same when this provisioner is killed
+# before it can clean up. The plugin starts its MCP server and its monitor
+# as `npx -y sideshow <subcommand>`, with SIDESHOW_URL taken from the
+# plugin's own option. The package needs Node 22.18 or newer.
+#
+# Two modes, chosen by ZUU_SHELL_CONFIGURED.
+#
+# Zuu shell mode (the variable is set):
+# - The server runs in a Docker container of <image> (default node:22-slim),
+#   as the calling user, published on a free port of 127.0.0.1. The
+#   container runs the sideshow package with npx. npm's cache is a directory
+#   on the host, $XDG_CACHE_HOME/agent-provision-sideshow/npm (default
+#   ~/.cache/...), mounted into the container, and npm prefers what the cache
+#   holds: only the first start fetches the package from the registry. To
+#   get a newer release of the package, delete that directory.
+# - The server's database is kept in <dir> (default ./data/sideshow,
+#   relative to the directory of .agentrc), mounted into the container, so
+#   posts outlive a run. When <dir> is inside a Git work tree, the
+#   provisioner stops unless an ignore rule of that repository matches it.
+# - One run per .agentrc: a second run for the same .agentrc stops with an
+#   error while the first is active.
+# - The `npx` on PATH belongs to node-legacy. The provisioner puts one
+#   launcher file, `sideshow`, in npm's global bin directory
+#   (`npm config get prefix`, plus /bin). npx runs an executable of the
+#   package's name from that directory before it asks the registry, so every
+#   `npx ... sideshow ...` call reaches the launcher. The launcher sets
+#   SIDESHOW_URL from AGENT_SIDESHOW_URL and runs
+#   `nave use node-modern npx -y sideshow` with the same arguments. `node`,
+#   `npm`, and npx calls for other packages do not use the launcher. It is
+#   removed when the last run that uses it exits. The provisioner stops when
+#   a different file of that name is already there.
+#
+# Plain mode (the variable is not set): no container, no launcher, no lock;
+# <dir> and <image> are not used. The server runs on the system's node,
+# `npx -y sideshow serve`, on <port> of 127.0.0.1 (default 8228, the default
+# of the plugin's URL option; the plugin's processes use that option), with
+# its database where sideshow keeps it. When a server already answers on
+# that port, the provisioner starts none.
+#
+# Per-run files: $XDG_RUNTIME_DIR/agent-provision-sideshow/<pid>/, removed
+# on exit. Design: notes/agent-plan.md, "sideshow".
+
+set -euo pipefail
+
+MARK='# Installed by the agent provisioner `sideshow` (klod). Do not edit.'
+
+say() { printf '[%s] sideshow provisioner: %s\n' "$(date +%T)" "$*" >&2; }
+die() { say "ERROR: $*"; exit 1; }
+
+DATA_DIR=./data/sideshow
+IMAGE=node:22-slim
+PLAIN_PORT=8228
+while [[ $# -gt 0 && "$1" != "--" ]]; do
+    case "$1" in
+        --data_dir=*) DATA_DIR=${1#*=} ;;
+        --image=*) IMAGE=${1#*=} ;;
+        --plain_port=*) PLAIN_PORT=${1#*=} ;;
+        *) die "unknown setting $1" ;;
+    esac
+    shift
+done
+[[ $# -ge 2 && "$1" == "--" ]] \
+    || die "usage: sideshow [--data_dir=<dir>] [--image=<image>] [--plain_port=<port>] -- <command> [args...]"
+shift
+[[ -n "$DATA_DIR" ]] || die "data_dir is empty"
+[[ -n "$IMAGE" ]] || die "image is empty"
+[[ "$PLAIN_PORT" =~ ^[0-9]+$ ]] || die "plain_port is not a number: $PLAIN_PORT"
+ZUU=no
+[[ -n "${ZUU_SHELL_CONFIGURED:-}" ]] && ZUU=yes
+if [[ "$ZUU" == yes ]]; then TOOLS=(docker curl flock python3 npm git); else TOOLS=(curl npx); fi
+for tool in "${TOOLS[@]}"; do
+    command -v "$tool" > /dev/null || die "$tool is not on PATH"
+done
+
+# A data_dir inside a Git work tree must be ignored by Git, or the server's
+# database shows up as untracked files of the project. Checked before the
+# provisioner writes anything.
+if [[ "$ZUU" == yes ]]; then
+    data_abs=$(realpath -m -- "$DATA_DIR")
+    existing=$data_abs
+    while [[ ! -d "$existing" ]]; do existing=$(dirname -- "$existing"); done
+    if top=$(git -C "$existing" rev-parse --show-toplevel 2>/dev/null); then
+        git -C "$top" check-ignore -q -- "$data_abs/" \
+            || die "data_dir $data_abs is in the Git work tree $top and no ignore rule matches it; add a rule for it to $top/.gitignore or $top/.git/info/exclude"
+    fi
+fi
+
+START_TIMEOUT=120
+RUN_BASE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/agent-provision-sideshow"
+RUN_DIR="$RUN_BASE/$$"
+CONTAINER=
+SERVER_PID=
+WATCHER_PID=
+LAUNCHER=
+
+mkdir -p -m 700 "$RUN_BASE"
+if [[ "$ZUU" == yes ]]; then
+    # One run per .agentrc: the lock is held on file descriptor 9 until this
+    # process and every process that inherited the descriptor have exited.
+    RC=$(realpath -m -- "$PWD/.agentrc")
+    exec 9> "$RUN_BASE/lock-$(printf '%s' "$RC" | sha256sum | cut -c1-32)"
+    flock -n 9 || die "another agent run for $RC is active; sideshow allows one run per .agentrc"
+fi
+
+launcher_text() {
+    printf '%s\n' '#!/usr/bin/env bash' "$MARK" \
+        '[[ -n "${AGENT_SIDESHOW_URL:-}" ]] && export SIDESHOW_URL="$AGENT_SIDESHOW_URL"' \
+        'exec nave use node-modern npx -y sideshow "$@"'
+}
+
+# True when another live run of this provisioner uses the same launcher.
+# Removes the per-run directories of runs that no longer exist.
+launcher_has_other_users() {
+    local d pid
+    for d in "$RUN_BASE"/*/; do
+        [[ -d "$d" ]] || continue
+        pid=$(basename "$d")
+        [[ "$pid" == "$$" ]] && continue
+        if kill -0 "$pid" 2>/dev/null; then
+            [[ "$(cat "$d/launcher" 2>/dev/null)" == "$LAUNCHER" ]] && return 0
+        else
+            rm -rf "$d"
+        fi
+    done
+    return 1
+}
+
+stop_server() {
+    if [[ -n "$CONTAINER" ]]; then
+        docker rm -f "$CONTAINER" > /dev/null 2>&1 || true
+        CONTAINER=
+    fi
+    if [[ -n "$SERVER_PID" ]]; then
+        kill -TERM -- "-$SERVER_PID" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            kill -0 -- "-$SERVER_PID" 2>/dev/null || break
+            sleep 0.2
+        done
+        kill -KILL -- "-$SERVER_PID" 2>/dev/null || true
+        SERVER_PID=
+    fi
+}
+
+answers() { [[ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$1/" 2>/dev/null)" == 200 ]]; }
+
+# wait_for_server <url> <still-running test> <log command>: waits until the
+# server answers HTTP 200; stops when it is no longer running or after
+# START_TIMEOUT seconds, printing the end of its log.
+wait_for_server() {
+    local url="$1" running="$2" log="$3" waited=0
+    until answers "$url"; do
+        if ! eval "$running"; then
+            eval "$log" 2>&1 | tail -20 >&2 || true
+            die "the sideshow server stopped before it answered at $url"
+        fi
+        if (( waited >= START_TIMEOUT )); then
+            eval "$log" 2>&1 | tail -20 >&2 || true
+            die "the sideshow server did not answer at $url within ${START_TIMEOUT}s"
+        fi
+        (( waited % 5 == 0 )) && say "waiting for the sideshow server at $url (${waited}s of ${START_TIMEOUT}s)"
+        sleep 1
+        waited=$((waited + 1))
+    done
+}
+
+cleanup() {
+    stop_server
+    [[ -n "$WATCHER_PID" ]] && kill "$WATCHER_PID" 2>/dev/null || true
+    if [[ -n "$LAUNCHER" && -f "$LAUNCHER" ]] && grep -qxF -- "$MARK" "$LAUNCHER" \
+        && ! launcher_has_other_users; then
+        rm -f "$LAUNCHER"
+    fi
+    rm -rf "$RUN_DIR"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+mkdir -p -m 700 "$RUN_DIR"
+
+if [[ "$ZUU" == yes ]]; then
+    prefix=$(npm config get prefix) || die "npm config get prefix failed"
+    [[ -n "$prefix" && "$prefix" == /* ]] || die "npm prefix is not an absolute path: $prefix"
+    LAUNCHER="$prefix/bin/sideshow"
+    if [[ -e "$LAUNCHER" || -L "$LAUNCHER" ]]; then
+        if [[ -f "$LAUNCHER" && ! -L "$LAUNCHER" ]] && grep -qxF -- "$MARK" "$LAUNCHER"; then
+            [[ "$(cat "$LAUNCHER")" == "$(launcher_text)" ]] || launcher_text > "$LAUNCHER"
+        else
+            bad="$LAUNCHER"
+            LAUNCHER=
+            die "$bad exists and is not this provisioner's file; remove it or uninstall the global sideshow package"
+        fi
+    else
+        mkdir -p -m 755 "$prefix/bin"
+        launcher_text > "$LAUNCHER"
+    fi
+    chmod 755 "$LAUNCHER"
+    printf '%s\n' "$LAUNCHER" > "$RUN_DIR/launcher"
+
+    mkdir -p -m 700 -- "$DATA_DIR" || die "cannot create data_dir $DATA_DIR"
+    DATA_DIR=$(realpath -e -- "$DATA_DIR")
+
+    PORT=$(python3 -c 'import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])') || die "could not find a free port"
+    URL="http://127.0.0.1:$PORT"
+
+    # The server writes $HOME/.sideshow/sideshow.db; the data directory is
+    # mounted there. It runs as the calling user, so the files belong to
+    # that user. docker prints its own progress when it pulls the image.
+    # npm's cache is kept on the host, so a start does not depend on the
+    # registry once the package is in the cache. prefer_offline makes npm use
+    # a cached package without asking the registry whether it is current.
+    NPM_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/agent-provision-sideshow/npm"
+    mkdir -p "$NPM_CACHE" || die "could not create the npm cache directory $NPM_CACHE"
+    CONTAINER="agent-sideshow-${AGENT_PROFILE:-run}-$$"
+    docker run -d --name "$CONTAINER" \
+        --user "$(id -u):$(id -g)" \
+        -p "127.0.0.1:$PORT:8228" \
+        -e HOME=/sideshow-home -e npm_config_cache=/npm-cache \
+        -e npm_config_prefer_offline=true \
+        -e npm_config_update_notifier=false \
+        -v "$NPM_CACHE:/npm-cache" \
+        -v "$DATA_DIR:/sideshow-home/.sideshow" \
+        --entrypoint npx "$IMAGE" -y sideshow serve --port 8228 --host 0.0.0.0 > /dev/null \
+        || die "docker run failed for image $IMAGE"
+
+    # When this provisioner disappears without cleaning up, the watcher
+    # removes the container, this run's directory, and the launcher unless
+    # another run uses it.
+    setsid bash -c "$(declare -f launcher_has_other_users)"'
+RUN_BASE=$3 LAUNCHER=$4 MARK=$5
+while kill -0 "$1" 2>/dev/null; do sleep 1; done
+docker rm -f "$2" > /dev/null 2>&1
+if [[ -f "$LAUNCHER" ]] && grep -qxF -- "$MARK" "$LAUNCHER" && ! launcher_has_other_users; then
+    rm -f "$LAUNCHER"
+fi' watcher "$$" "$CONTAINER" "$RUN_BASE" "$LAUNCHER" "$MARK" > /dev/null 2>&1 9>&- &
+    WATCHER_PID=$!
+
+    wait_for_server "$URL" \
+        '[[ "$(docker inspect -f "{{.State.Running}}" "$CONTAINER" 2>/dev/null)" == true ]]' \
+        'docker logs "$CONTAINER"'
+    say "sideshow server: $URL, data in $DATA_DIR"
+else
+    # Plain mode: the system's node, no container, no launcher, no lock. The
+    # plugin's processes use the plugin's URL option, whose default is this
+    # port, so the server listens there.
+    URL="http://127.0.0.1:$PLAIN_PORT"
+    if answers "$URL"; then
+        say "not a zuu shell: a sideshow server already answers at $URL; using it"
+    else
+        setsid npx -y sideshow serve --port "$PLAIN_PORT" --host 127.0.0.1 > "$RUN_DIR/server.log" 2>&1 &
+        SERVER_PID=$!
+        # Stops the server when this provisioner disappears without
+        # cleaning up.
+        setsid bash -c 'while kill -0 "$1" 2>/dev/null; do sleep 1; done
+kill -TERM -- "-$2" 2>/dev/null; sleep 2; kill -KILL -- "-$2" 2>/dev/null' \
+            watcher "$$" "$SERVER_PID" > /dev/null 2>&1 &
+        WATCHER_PID=$!
+        wait_for_server "$URL" 'kill -0 "$SERVER_PID" 2>/dev/null' 'cat "$RUN_DIR/server.log"'
+        say "not a zuu shell: sideshow server on the system's node: $URL"
+    fi
+fi
+
+export SIDESHOW_URL="$URL" AGENT_SIDESHOW_URL="$URL"
+
+status=0
+"$@" || status=$?
+exit "$status"

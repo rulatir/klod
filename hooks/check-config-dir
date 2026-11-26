@@ -1,0 +1,25 @@
+#!/bin/bash
+# SessionStart hook: warns when the session runs with CLAUDE_CONFIG_DIR set
+# to a directory other than ~/.claude. With such a value, Claude Code uses
+# that directory instead of ~/.claude, so the session has different memory,
+# transcripts and settings than a terminal claude session.
+# Design: notes/agent-plan.md, "Continuity with ~/.claude".
+#
+# Register it in a project's .claude/settings.local.json. Project settings
+# load whatever CLAUDE_CONFIG_DIR is; ~/.claude/settings.json does not load
+# when the variable points elsewhere.
+
+#
+# Silent also when agent built the directory (AGENT_CLAUDE_CONFIG=built,
+# notes/agent-plan.md, "Per-project Claude Code config"): its data entries
+# are links into ~/.claude.
+
+cat > /dev/null
+[[ -z "${CLAUDE_CONFIG_DIR:-}" ]] && exit 0
+[[ "${AGENT_CLAUDE_CONFIG:-}" == built ]] && exit 0
+[[ "$(realpath -m "$CLAUDE_CONFIG_DIR")" == "$(realpath -m "$HOME/.claude")" ]] && exit 0
+msg="CLAUDE_CONFIG_DIR is set to $CLAUDE_CONFIG_DIR. This session does not use ~/.claude: its memory, transcripts and settings differ from terminal claude sessions."
+jq -n --arg m "$msg" '{
+  systemMessage: $m,
+  hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $m}
+}'

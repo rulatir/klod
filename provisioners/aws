@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# aws --role_arn=<arn> --region=<region> [--profile=<name>]
+#     [--config_file=<path>] [--credentials_file=<path>] -- <command> [args...]
+#
+# agent provisioner. Assumes <arn> with the developer's AWS credentials and
+# runs <command> with the AWS variables pointing at the temporary credentials
+# only. --config_file and --credentials_file name the developer's AWS files;
+# without them the AWS CLI looks the credentials up as usual. Relative paths
+# resolve against the current directory.
+#
+# The temporary credentials go to a directory per run under
+# $XDG_RUNTIME_DIR/agent-provision-aws. A background process renews them
+# every 45 minutes; when <command> exits, the provisioner stops it, deletes
+# the directory and exits with the command's status. The developer's
+# credentials stay in the developer's AWS files: no process this provisioner
+# starts holds them in its environment or arguments.
+#
+# Ported from thenard/bin/agent-sandbox, without its zuu shell check and
+# its fixed role.
+
+set -euo pipefail
+
+PROFILE=agent
+ROLE_ARN=
+REGION=
+RENEW_EVERY=2700
+RETRY_EVERY=60
+
+say() { printf '[%s] aws provisioner: %s\n' "$(date +%T)" "$*" >&2; }
+die() { say "ERROR: $*"; exit 1; }
+
+while [[ $# -gt 0 && "$1" != "--" ]]; do
+    case "$1" in
+        --role_arn=*) ROLE_ARN=${1#*=} ;;
+        --region=*) REGION=${1#*=} ;;
+        --profile=*) PROFILE=${1#*=} ;;
+        --config_file=*)
+            f=$(realpath -e -- "${1#*=}") || die "config_file ${1#*=} does not exist"
+            export AWS_CONFIG_FILE="$f" ;;
+        --credentials_file=*)
+            f=$(realpath -e -- "${1#*=}") || die "credentials_file ${1#*=} does not exist"
+            export AWS_SHARED_CREDENTIALS_FILE="$f" ;;
+        *) die "unknown setting $1" ;;
+    esac
+    shift
+done
+[[ $# -ge 2 && "$1" == "--" ]] || die "usage: aws --role_arn=... --region=... [...] -- <command> [args...]"
+shift
+[[ -n $ROLE_ARN ]] || die "role_arn is required"
+[[ -n $REGION ]] || die "region is required"
+
+# One directory per run, so that concurrent agents keep separate files.
+BASE_DIR=${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is unset}/agent-provision-aws
+DIR=$BASE_DIR/$$
+umask 077
+mkdir -p "$DIR"
+LOG=$DIR/renew.log
+
+# assume: writes fresh temporary credentials for the role to $DIR/credentials.
+# The assume-role reply goes from aws to jq through a pipe and from jq to a
+# file, never into a variable, an argument or the environment.
+assume() {
+    local tmp=$DIR/credentials.tmp
+    aws sts assume-role --role-arn "$ROLE_ARN" \
+        --role-session-name "agent-$(id -un)-$(date +%s)" --duration-seconds 3600 \
+        --query Credentials --output json \
+    | jq -r --arg p "$PROFILE" '"[\($p)]",
+        "aws_access_key_id = \(.AccessKeyId)",
+        "aws_secret_access_key = \(.SecretAccessKey)",
+        "aws_session_token = \(.SessionToken)",
+        "# expires \(.Expiration)"' > "$tmp" \
+    && [[ -s $tmp ]] && mv "$tmp" "$DIR/credentials"
+}
+
+printf '[profile %s]\nregion = %s\n' "$PROFILE" "$REGION" > "$DIR/config"
+
+say "assuming $ROLE_ARN"
+assume || { rm -rf "$DIR"; die "assume-role failed; do your credentials allow assuming $ROLE_ARN?"; }
+say "credentials valid until $(sed -n 's/^# expires //p' "$DIR/credentials"); renewing every $((RENEW_EVERY / 60)) min, log: $LOG"
+
+renew() {
+    trap 'kill $! 2>/dev/null; exit 0' TERM
+    while :; do
+        sleep "$RENEW_EVERY" & wait $!
+        until assume; do
+            say "renewal failed; retrying in $RETRY_EVERY s"
+            sleep "$RETRY_EVERY" & wait $!
+        done
+        say "renewed; valid until $(sed -n 's/^# expires //p' "$DIR/credentials")"
+    done
+}
+renew >>"$LOG" 2>&1 &
+renewer=$!
+# On exit: stop the renewal and delete this run's credentials.
+trap 'kill "$renewer" 2>/dev/null || true; wait "$renewer" 2>/dev/null || true; rm -rf "$DIR"' EXIT
+
+# The command sees only the agent profile. Variables that would let the AWS
+# CLI pick other credentials are removed.
+status=0
+env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
+    -u AWS_DEFAULT_PROFILE -u AWS_ROLE_ARN -u AWS_WEB_IDENTITY_TOKEN_FILE \
+    -u AWS_CONTAINER_CREDENTIALS_FULL_URI -u AWS_CONTAINER_CREDENTIALS_RELATIVE_URI \
+    AWS_CONFIG_FILE="$DIR/config" AWS_SHARED_CREDENTIALS_FILE="$DIR/credentials" \
+    AWS_PROFILE="$PROFILE" AWS_REGION="$REGION" \
+    "$@" || status=$?
+exit "$status"

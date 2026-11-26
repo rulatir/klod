@@ -1,0 +1,83 @@
+# Sourced by agent provisioners. Needs say() and die() of the provisioner.
+#
+# agent_install <program> <version> <archive url> <checksums url> [aur package...]
+#
+# Sets AGENT_PROGRAM to the path of <program>, installing it when it is not
+# there. Order:
+#   1. <program> on PATH.
+#   2. <program> in agent's tools directory, from an earlier run (step 5).
+#   3. The distribution's repositories: a pacman package named <program>.
+#   4. The AUR, when yay or paru is installed: the first [aur package] that
+#      exists.
+#   5. The project's release archive (.tar.gz) of <version>, checked against
+#      the release's checksum file, unpacked to
+#      $XDG_DATA_HOME/claude-agent/tools/<program>-<version>/<program>.
+# Before each installation it shows the command or the download and asks on
+# the terminal; "no" moves to the next step. Without a terminal, and when
+# every step is declined or fails, the provisioner stops.
+#
+# Steps 3 and 4 cover Arch Linux. On another distribution the function goes
+# from step 2 to step 5.
+
+_agent_install_ask() {
+    local answer
+    { exec 8<>/dev/tty; } 2>/dev/null \
+        || die "$1 is not installed, and there is no terminal to ask on. Run agent in a terminal"
+    printf '%s [y/N] ' "$2" >&8
+    IFS= read -r answer <&8 || answer=
+    exec 8>&-
+    [[ $answer == [yY]* ]]
+}
+
+agent_install() {
+    local name=$1 version=$2 url=$3 sums=$4
+    shift 4
+    local tools=${XDG_DATA_HOME:-$HOME/.local/share}/claude-agent/tools/$name-$version
+    local helper pkg work archive found
+
+    if AGENT_PROGRAM=$(command -v "$name"); then return 0; fi
+    if [[ -x $tools/$name ]]; then AGENT_PROGRAM=$tools/$name; return 0; fi
+    say "$name is not installed"
+
+    if command -v pacman >/dev/null 2>&1 && pacman -Si "$name" >/dev/null 2>&1; then
+        if _agent_install_ask "$name" "Install it from the distribution's repositories with: sudo pacman -S $name ?"; then
+            sudo pacman -S "$name" || say "pacman did not install $name"
+            if AGENT_PROGRAM=$(command -v "$name"); then return 0; fi
+        fi
+    fi
+
+    for helper in yay paru; do
+        command -v "$helper" >/dev/null 2>&1 || continue
+        for pkg in "$@"; do
+            "$helper" -Si "$pkg" >/dev/null 2>&1 || continue
+            if _agent_install_ask "$name" "Install it from the AUR with: $helper -S $pkg ?"; then
+                "$helper" -S "$pkg" || say "$helper did not install $pkg"
+                if AGENT_PROGRAM=$(command -v "$name"); then return 0; fi
+            fi
+            break
+        done
+        break
+    done
+
+    _agent_install_ask "$name" "Download $name $version from $url and install it as $tools/$name ?" \
+        || die "$name is needed and was not installed"
+    work=$(mktemp -d "${TMPDIR:-/tmp}/agent-install.XXXXXX")
+    archive=$work/${url##*/}
+    say "downloading ${url##*/}"
+    curl -fL --progress-bar -o "$archive" "$url" || { rm -rf "$work"; die "download of $url failed"; }
+    curl -fsL -o "$work/sums" "$sums" || { rm -rf "$work"; die "download of the checksum file $sums failed; $name not installed"; }
+    if ! (cd "$work" && grep -F " ${url##*/}" sums | sed 's/ \*/  /' | grep . | sha256sum -c - >/dev/null); then
+        rm -rf "$work"
+        die "the checksum of ${url##*/} does not match ${sums##*/}; $name not installed"
+    fi
+    say "the checksum matches ${sums##*/}"
+    mkdir "$work/x"
+    tar -xzf "$archive" -C "$work/x" || { rm -rf "$work"; die "cannot unpack ${url##*/}"; }
+    found=$(find "$work/x" -type f -name "$name" | head -n 1)
+    [[ -n $found ]] || { rm -rf "$work"; die "the archive ${url##*/} has no file named $name"; }
+    mkdir -p "$tools"
+    install -m 755 "$found" "$tools/$name"
+    rm -rf "$work"
+    say "installed $tools/$name"
+    AGENT_PROGRAM=$tools/$name
+}

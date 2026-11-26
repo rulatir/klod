@@ -1,0 +1,311 @@
+#!/bin/bash
+# agent [args...]
+#
+# Starts the agent UI configured in ./.agentrc. agent runs the provisioners
+# that .agentrc lists, in order, then klod --run (unless klod = no), then the
+# command with [args...] appended. Each provisioner starts the next step as a
+# child and cleans up after it exits. Format and provisioner protocol:
+# notes/agent-plan.md.
+#
+# Without ./.agentrc, agent starts claude-desktop for the directory where
+# the user ran claude before: command = claude-desktop --profile <profile>,
+# provision = last-window claude-desktop, and klod = yes when ./.agentsdeny
+# exists, no otherwise.
+#
+# docker = no in .agentrc: no process started by the command reaches the
+# Docker daemon. agent passes --no-docker to klod, which starts the sandbox
+# without the group docker. docker = no needs klod = yes.
+#
+# git = read in .agentrc: no process started by the command changes the Git
+# repository of the current directory (commits, index, branches, config);
+# reading it works. agent passes --git-read-only to klod. Default: git =
+# write. git = read needs klod = yes.
+#
+# exec-grant = <exe> <right>... in .agentrc: <exe>, a path relative to
+# agent's directory, runs with the listed rights from grants/ (klod
+# --exec-grant). The key may appear more than once, one executable per
+# line. exec-grant needs klod = yes.
+#
+# With klod = yes, agent stops unless .agentsdeny lists .agentrc and
+# .agentsdeny: a process inside the sandbox that can write either file can
+# turn the sandbox off for the next run.
+#
+# agent exports AGENT_PROFILE (the profile name: .agentrc's profile, default
+# the current directory's name) and AGENT_PROFILE_DIR
+# ($XDG_CONFIG_HOME/claude-agent/profiles/<profile>, created by agent).
+#
+# Tokens: agent exports AGENT_SECRETS_DIR ($AGENT_PROFILE_DIR/secrets, mode
+# 700), where a provisioner keeps a token as the file <provisioner>.token,
+# and AGENT_LIB_DIR (<agent's directory>/lib). A provisioner gets its token
+# with lib/agent-secret, which asks for it on the terminal when the file
+# does not exist. No token is in .agentrc or in an argument list. With
+# klod = yes the directory is denied inside the sandbox.
+#
+# Startup prompt: agent exports AGENT_STARTUP_PROMPT_DIR, an empty directory
+# for this run ($XDG_RUNTIME_DIR/agent-startup-prompt/<agent's PID>), and
+# AGENT_PROVISION (the provisioner names in order). A provisioner adds an
+# item by writing <provisioner>.md or <provisioner>.<name>.md there. The
+# SessionStart hook hooks/startup-prompt hands all items to the session as
+# one text; with no item it prints nothing. Deleting an item's file removes
+# the item. Without XDG_RUNTIME_DIR there is no directory.
+#
+# AGENT_PROVISIONERS_DIR overrides the provisioner directory (default
+# <agent's directory>/provisioners).
+set -e
+
+die() { echo "agent: $*" >&2; exit 1; }
+
+AGENT_HOME=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+KLOD="$AGENT_HOME/klod"
+PROVISIONERS_DIR="${AGENT_PROVISIONERS_DIR:-$AGENT_HOME/provisioners}"
+RC="$PWD/.agentrc"
+HAVE_RC=no
+[[ -f "$RC" ]] && HAVE_RC=yes
+
+# expand_entry <entry>
+# Same rules as klod's expand_entry: writes <entry> to EXPANDED with a leading
+# "~" or "~/" replaced by $HOME and each $NAME or ${NAME} replaced by the
+# environment variable NAME. A "$" not followed by a name stays literal. No
+# eval. Returns 1 and writes the name to UNSET_NAME when a referenced variable
+# is unset.
+expand_entry() {
+  local rest="$1" re='^\{([A-Za-z_][A-Za-z0-9_]*)\}(.*)$|^([A-Za-z_][A-Za-z0-9_]*)(.*)$'
+  local name
+  EXPANDED=""
+  if [[ "$rest" == "~" || "$rest" == "~/"* ]]; then
+    rest="$HOME${rest:1}"
+  fi
+  while [[ "$rest" == *'$'* ]]; do
+    EXPANDED+="${rest%%\$*}"
+    rest="${rest#*\$}"
+    if [[ "$rest" =~ $re ]]; then
+      name="${BASH_REMATCH[1]}${BASH_REMATCH[3]}"
+      rest="${BASH_REMATCH[2]}${BASH_REMATCH[4]}"
+      if ! printenv "$name" >/dev/null; then
+        UNSET_NAME="$name"
+        return 1
+      fi
+      EXPANDED+="$(printenv "$name")"
+    else
+      EXPANDED+='$'
+    fi
+  done
+  EXPANDED+="$rest"
+}
+
+# expand_or_die <lineno> <value>: expand_entry, stopping on an unset variable.
+expand_or_die() {
+  expand_entry "$2" || die ".agentrc:$1: variable $UNSET_NAME is unset"
+}
+
+COMMAND=()
+USE_KLOD=yes
+USE_DOCKER=yes
+USE_GIT=write
+PROFILE="${PWD##*/}"
+PROFILE="${PROFILE//[^A-Za-z0-9_-]/_}"
+PROVISION=()
+SETTING_PROV=()
+SETTING_ARG=()
+ENV_SET=()
+EXEC_GRANTS=()
+declare -A SEEN
+
+lineno=0
+while IFS= read -r line || [[ -n "$line" ]]; do
+  lineno=$((lineno + 1))
+  line="${line#"${line%%[![:space:]]*}"}"
+  line="${line%"${line##*[![:space:]]}"}"
+  [[ -z "$line" || "$line" == '#'* ]] && continue
+  [[ "$line" =~ ^([A-Za-z0-9_.-]+)[[:space:]]*=[[:space:]]*(.*)$ ]] \
+    || die ".agentrc:$lineno: expected 'key = value'"
+  key="${BASH_REMATCH[1]}"
+  value="${BASH_REMATCH[2]}"
+  if [[ "$key" != exec-grant ]]; then
+    [[ -z "${SEEN[$key]}" ]] || die ".agentrc:$lineno: $key is set twice"
+    SEEN[$key]=1
+  fi
+
+  case "$key" in
+    command)
+      read -ra words <<< "$value"
+      for w in "${words[@]}"; do
+        expand_or_die "$lineno" "$w"
+        COMMAND+=("$EXPANDED")
+      done
+      ;;
+    profile)
+      [[ "$value" =~ ^[A-Za-z0-9_-]+$ ]] || die ".agentrc:$lineno: profile must match [A-Za-z0-9_-]+"
+      PROFILE="$value"
+      ;;
+    klod)
+      [[ "$value" == yes || "$value" == no ]] || die ".agentrc:$lineno: klod must be yes or no"
+      USE_KLOD="$value"
+      ;;
+    docker)
+      [[ "$value" == yes || "$value" == no ]] || die ".agentrc:$lineno: docker must be yes or no"
+      USE_DOCKER="$value"
+      ;;
+    git)
+      [[ "$value" == read || "$value" == write ]] || die ".agentrc:$lineno: git must be read or write"
+      USE_GIT="$value"
+      ;;
+    provision)
+      read -ra words <<< "$value"
+      for p in "${words[@]}"; do
+        [[ "$p" =~ ^[A-Za-z0-9_-]+$ ]] || die ".agentrc:$lineno: invalid provisioner name $p"
+        [[ -x "$PROVISIONERS_DIR/$p" ]] || die ".agentrc:$lineno: no provisioner $p in $PROVISIONERS_DIR"
+        PROVISION+=("$p")
+      done
+      ;;
+    exec-grant)
+      read -ra words <<< "$value"
+      (( ${#words[@]} >= 2 )) || die ".agentrc:$lineno: exec-grant needs <exe> <right>..."
+      [[ "${words[0]}" != /* && "${words[0]}" != *=* ]] \
+        || die ".agentrc:$lineno: exec-grant: the executable must be a path relative to $AGENT_HOME"
+      EXEC_GRANTS+=("${words[0]}=$(IFS=,; echo "${words[*]:1}")")
+      ;;
+    env.*)
+      name="${key#env.}"
+      [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die ".agentrc:$lineno: invalid variable name $name"
+      expand_or_die "$lineno" "$value"
+      ENV_SET+=("$name=$EXPANDED")
+      ;;
+    *.*)
+      prov="${key%%.*}"
+      name="${key#*.}"
+      [[ "$prov" =~ ^[A-Za-z0-9_-]+$ && "$name" =~ ^[A-Za-z0-9_-]+$ ]] \
+        || die ".agentrc:$lineno: invalid setting name $key"
+      expand_or_die "$lineno" "$value"
+      SETTING_PROV+=("$prov")
+      SETTING_ARG+=("--$name=$EXPANDED")
+      ;;
+    *)
+      die ".agentrc:$lineno: unknown key $key"
+      ;;
+  esac
+done < <([[ "$HAVE_RC" == yes ]] && cat "$RC")
+
+if [[ "$HAVE_RC" == no ]]; then
+  COMMAND=(claude-desktop --profile "$PROFILE")
+  for p in last-window claude-desktop; do
+    [[ -x "$PROVISIONERS_DIR/$p" ]] || die "no provisioner $p in $PROVISIONERS_DIR"
+    PROVISION+=("$p")
+  done
+  [[ -f "$PWD/.agentsdeny" ]] || USE_KLOD=no
+  echo "agent: no .agentrc in $PWD; using the defaults" >&2
+fi
+
+(( ${#COMMAND[@]} > 0 )) || die ".agentrc has no command"
+
+# docker = no is carried out by klod (klod --no-docker).
+[[ "$USE_DOCKER" == yes || "$USE_KLOD" == yes ]] \
+  || die ".agentrc: docker = no needs klod = yes"
+
+# git = read is carried out by klod (klod --git-read-only).
+[[ "$USE_GIT" == write || "$USE_KLOD" == yes ]] \
+  || die ".agentrc: git = read needs klod = yes"
+
+# exec-grant is carried out by klod (klod --exec-grant).
+(( ${#EXEC_GRANTS[@]} == 0 )) || [[ "$USE_KLOD" == yes ]] \
+  || die ".agentrc: exec-grant needs klod = yes"
+
+for prov in "${SETTING_PROV[@]}"; do
+  [[ " ${PROVISION[*]} " == *" $prov "* ]] \
+    || die ".agentrc has settings for $prov, which provision does not list"
+done
+
+# klod denies each listed path as "<resolved path>{,/,/**}". A path with
+# characters that klod escapes does not match here, and agent stops.
+if [[ "$USE_KLOD" == yes ]]; then
+  profile=$("$KLOD" --print-profile "$PWD") || die "klod --print-profile failed"
+  for f in .agentrc .agentsdeny; do
+    resolved=$(realpath -m -- "$PWD/$f")
+    [[ "$profile" == *"deny \"$resolved{,/,/**}\" "* ]] \
+      || die ".agentsdeny does not list $f; add it, or the sandbox can rewrite it"
+  done
+fi
+
+# Per-profile state for provisioners and the command: one directory per
+# profile under $XDG_CONFIG_HOME/claude-agent/profiles.
+[[ -n "$PROFILE" ]] || die "no profile name; set profile in .agentrc"
+AGENT_PROFILE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-agent/profiles/$PROFILE"
+mkdir -p -m 700 "$AGENT_PROFILE_DIR"
+export AGENT_PROFILE="$PROFILE" AGENT_PROFILE_DIR
+
+# Tokens of this project's provisioners: one file per token in
+# $AGENT_PROFILE_DIR/secrets (lib/agent-secret). With klod = yes the
+# directory is denied inside the sandbox (klod --deny).
+AGENT_SECRETS_DIR="$AGENT_PROFILE_DIR/secrets"
+mkdir -p -m 700 "$AGENT_SECRETS_DIR"
+chmod 700 "$AGENT_SECRETS_DIR"
+export AGENT_SECRETS_DIR AGENT_LIB_DIR="$AGENT_HOME/lib"
+
+# Startup prompt: one directory per run. A provisioner adds an item by
+# writing a Markdown file there; hooks/startup-prompt joins the items into
+# one text for the session. agent replaces itself with the chain, which keeps
+# agent's PID, so a directory named after a PID that no longer runs is from
+# an ended run and is deleted here.
+export AGENT_PROVISION="${PROVISION[*]}"
+if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+  startup_base="$XDG_RUNTIME_DIR/agent-startup-prompt"
+  mkdir -p -m 700 "$startup_base"
+  for d in "$startup_base"/*/; do
+    pid="${d%/}"
+    pid="${pid##*/}"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && ! kill -0 "$pid" 2>/dev/null; then
+      rm -rf -- "$d"
+    fi
+  done
+  AGENT_STARTUP_PROMPT_DIR="$startup_base/$$"
+  rm -rf -- "$AGENT_STARTUP_PROMPT_DIR"
+  mkdir -m 700 "$AGENT_STARTUP_PROMPT_DIR"
+  export AGENT_STARTUP_PROMPT_DIR
+fi
+
+for kv in "${ENV_SET[@]}"; do
+  export "${kv%%=*}=${kv#*=}"
+done
+
+# Per-project Claude Code config (notes/agent-plan.md, "Per-project Claude
+# Code config"): lib/claude-config-build carries the last run's changes back
+# into $AGENT_PROFILE_DIR/overrides, then builds
+# $AGENT_PROFILE_DIR/claude-code from the shared input
+# (AGENT_CLAUDE_SHARED, default ~/.claude) and the overrides. The
+# provisioners and the command get it as CLAUDE_CONFIG_DIR. A
+# CLAUDE_CONFIG_DIR set in .agentrc (env.CLAUDE_CONFIG_DIR) turns this off.
+CONFIG_BUILD="$AGENT_HOME/lib/claude-config-build"
+BUILT_CONFIG=
+if [[ " ${ENV_SET[*]%%=*} " != *" CLAUDE_CONFIG_DIR "* ]]; then
+  BUILT_CONFIG="$AGENT_PROFILE_DIR/claude-code"
+  "$CONFIG_BUILD" prepare --shared "${AGENT_CLAUDE_SHARED:-$HOME/.claude}" \
+    --overrides "$AGENT_PROFILE_DIR/overrides" --built "$BUILT_CONFIG" \
+    || die "building the Claude Code config $BUILT_CONFIG failed"
+  export CLAUDE_CONFIG_DIR="$BUILT_CONFIG" AGENT_CLAUDE_CONFIG=built
+fi
+
+CHAIN=()
+for p in "${PROVISION[@]}"; do
+  CHAIN+=("$PROVISIONERS_DIR/$p")
+  for i in "${!SETTING_PROV[@]}"; do
+    [[ "${SETTING_PROV[$i]}" == "$p" ]] && CHAIN+=("${SETTING_ARG[$i]}")
+  done
+  CHAIN+=(--)
+done
+# Records the built config after the provisioners added to it, so the next
+# start carries back only the command's changes.
+[[ -z "$BUILT_CONFIG" ]] || CHAIN+=("$CONFIG_BUILD" record --built "$BUILT_CONFIG" --)
+if [[ "$USE_KLOD" == yes ]]; then
+  CHAIN+=("$KLOD")
+  [[ "$USE_DOCKER" == yes ]] || CHAIN+=(--no-docker)
+  [[ "$USE_GIT" == write ]] || CHAIN+=(--git-read-only)
+  for g in "${EXEC_GRANTS[@]}"; do
+    CHAIN+=(--exec-grant "$g")
+  done
+  CHAIN+=(--deny "$AGENT_SECRETS_DIR")
+  CHAIN+=(--run "$PWD" --)
+fi
+CHAIN+=("${COMMAND[@]}" "$@")
+
+echo "agent: profile: $PROFILE; provision: ${PROVISION[*]:-none}; klod: $USE_KLOD; docker: $USE_DOCKER; git: $USE_GIT; exec-grant: ${EXEC_GRANTS[*]:-none}; command: ${COMMAND[*]} $*" >&2
+exec "${CHAIN[@]}"

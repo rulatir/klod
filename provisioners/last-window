@@ -1,0 +1,277 @@
+#!/usr/bin/python3 -I
+# last-window [--grace=<s>] [--term_timeout=<s>] -- <command> [args...]
+#
+# agent provisioner. Runs <command> and kills its process tree when the last
+# of its windows closes. A window counts when KWin reports it as a normal
+# window or a dialog, not hidden, with a pid in the tree of <command>.
+# Killing starts after the tree has shown at least one window and then shown
+# none for <grace> seconds (default 3). SIGTERM goes to the processes that
+# owned the windows; for Electron that is the main process, which then quits
+# the app in order and writes its cookie store. SIGKILL goes to every process
+# of the tree still alive after <term_timeout> seconds (default 10). Exits
+# with the command's status.
+#
+# Needs KWin (KDE Plasma 6). The provisioner loads a KWin script over D-Bus;
+# the script calls the method Windows on this provisioner's D-Bus name each
+# time a window appears, disappears, or changes its hidden state. When the
+# script does not load, the provisioner stops before starting <command>.
+#
+# The script reports once right after it loads. When no report comes within
+# 10 seconds, the provisioner kills the tree as above, so a broken script
+# cannot leave the command running unwatched.
+#
+# --kwin=no skips the KWin script, for tests: window reports then come only
+# from D-Bus callers.
+
+import os
+import signal
+import sys
+import tempfile
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+import gi
+gi.require_version("GLibUnix", "2.0")
+from gi.repository import GLib, GLibUnix
+
+IFACE = "org.klod.Agent"
+FIRST_REPORT_TIMEOUT = 10
+
+KWIN_SCRIPT = r"""
+const SVC = "@SVC@";
+function report(gone) {
+  const pids = [];
+  for (const w of workspace.windowList()) {
+    if (w === gone || w.hidden) continue;
+    if (w.normalWindow || w.dialog) pids.push(w.pid);
+  }
+  callDBus(SVC, "/", "org.klod.Agent", "Windows", pids.join(","));
+}
+function watch(w) {
+  if (w.hiddenChanged) w.hiddenChanged.connect(() => report(null));
+}
+workspace.windowList().forEach(watch);
+workspace.windowAdded.connect((w) => { watch(w); report(null); });
+workspace.windowRemoved.connect((w) => report(w));
+report(null);
+"""
+
+
+def say(msg):
+    print(f"last-window provisioner: {msg}", file=sys.stderr, flush=True)
+
+
+def die(msg):
+    say(f"ERROR: {msg}")
+    sys.exit(1)
+
+
+def parse_args(argv):
+    opts = {"grace": "3", "term_timeout": "10", "kwin": "yes"}
+    i = 0
+    while i < len(argv) and argv[i] != "--":
+        key, sep, value = argv[i].partition("=")
+        name = key[2:] if key.startswith("--") else ""
+        if not sep or name not in opts:
+            die(f"unknown setting {argv[i]}")
+        opts[name] = value
+        i += 1
+    if i >= len(argv) - 1:
+        die("usage: last-window [--grace=<s>] [--term_timeout=<s>] -- <command> [args...]")
+    try:
+        grace = float(opts["grace"])
+        term_timeout = float(opts["term_timeout"])
+    except ValueError:
+        die("grace and term_timeout must be numbers")
+    if opts["kwin"] not in ("yes", "no"):
+        die("kwin must be yes or no")
+    return grace, term_timeout, opts["kwin"] == "yes", argv[i + 1:]
+
+
+def start_time(pid):
+    """Start time of pid in clock ticks (/proc/<pid>/stat field 22), or None."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def tree(root):
+    """Pids of root and its descendants, read from /proc."""
+    children = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat") as f:
+                stat = f.read()
+        except OSError:
+            continue
+        # The command name in field 2 may contain spaces; ppid follows ")".
+        ppid = int(stat.rsplit(")", 1)[1].split()[1])
+        children.setdefault(ppid, []).append(int(entry))
+    found, todo = set(), [root]
+    while todo:
+        pid = todo.pop()
+        if pid in found:
+            continue
+        found.add(pid)
+        todo.extend(children.get(pid, []))
+    return found
+
+
+class Watchdog(dbus.service.Object):
+    def __init__(self, bus, child, grace, term_timeout):
+        super().__init__(bus, "/")
+        self.child = child
+        self.grace = grace
+        self.term_timeout = term_timeout
+        self.armed = False
+        self.timer = None
+        self.killing = False
+        self.reported = False
+        self.window_pids = set()
+        self.hard_done = False
+        self.on_hard_done = None
+        GLib.timeout_add(FIRST_REPORT_TIMEOUT * 1000, self.check_first_report)
+
+    def check_first_report(self):
+        if not self.reported and not self.killing:
+            say(f"no window report in {FIRST_REPORT_TIMEOUT} s; the KWin script does not work")
+            self.kill()
+        return False
+
+    @dbus.service.method(IFACE, in_signature="s")
+    def Windows(self, pids):
+        self.reported = True
+        if self.killing:
+            return
+        reported = {int(p) for p in pids.split(",") if p.strip().isdigit()}
+        owners = reported & tree(self.child)
+        self.window_pids |= owners
+        if owners:
+            if not self.armed:
+                say("first window seen; the tree is killed when its last window closes")
+            self.armed = True
+            if self.timer is not None:
+                GLib.source_remove(self.timer)
+                self.timer = None
+        elif self.armed and self.timer is None:
+            self.timer = GLib.timeout_add(int(self.grace * 1000), self.last_window_closed)
+
+    def last_window_closed(self):
+        say(f"no window left for {self.grace:g} s")
+        return self.kill()
+
+    def kill(self):
+        self.timer = None
+        self.killing = True
+        pids = tree(self.child)
+        # Without a known window owner (no report came), every process gets
+        # SIGTERM.
+        targets = (self.window_pids & pids) or pids
+        started = {p: start_time(p) for p in pids}
+        say(f"SIGTERM to {len(targets)} of {len(pids)} processes")
+        self.signal_all(targets, signal.SIGTERM)
+        GLib.timeout_add(int(self.term_timeout * 1000), self.kill_hard, started)
+        return False
+
+    def kill_hard(self, started):
+        # A process that the SIGTERM orphaned is no longer in the tree, so the
+        # processes taken at SIGTERM time are checked as well; the start time
+        # tells a surviving process from a new one that reuses its pid.
+        alive = {p for p, t in started.items() if t is not None and start_time(p) == t}
+        alive |= {p for p in tree(self.child) if start_time(p) is not None}
+        if alive:
+            say(f"SIGKILL to {len(alive)} processes still alive")
+            self.signal_all(alive, signal.SIGKILL)
+        self.hard_done = True
+        if self.on_hard_done:
+            self.on_hard_done()
+        return False
+
+    @staticmethod
+    def signal_all(pids, sig):
+        for p in pids:
+            try:
+                os.kill(p, sig)
+            except ProcessLookupError:
+                pass
+
+
+def main():
+    grace, term_timeout, use_kwin, command = parse_args(sys.argv[1:])
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    service = f"org.klod.agent.lastwindow.p{os.getpid()}"
+    name = dbus.service.BusName(service, bus)
+
+    scripting = None
+    plugin = f"klod-agent-last-window-{os.getpid()}"
+    script_file = None
+    if use_kwin:
+        try:
+            scripting = dbus.Interface(bus.get_object("org.kde.KWin", "/Scripting"),
+                                       "org.kde.kwin.Scripting")
+            fd, script_file = tempfile.mkstemp(prefix="last-window-", suffix=".js")
+            with os.fdopen(fd, "w") as f:
+                f.write(KWIN_SCRIPT.replace("@SVC@", service))
+            # loadScript is overloaded (s and ss); dbus-python needs the
+            # signature to pick the two-argument form.
+            script_id = int(scripting.loadScript(script_file, plugin, signature="ss"))
+            if script_id < 0:
+                raise RuntimeError(f"loadScript returned {script_id}")
+        except Exception as e:
+            if script_file:
+                os.unlink(script_file)
+            die(f"cannot load the KWin script ({e}); command not started")
+
+    # The child stays in this process group, so it keeps the terminal.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    pid = os.fork()
+    if pid == 0:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        try:
+            os.execvp(command[0], command)
+        except OSError as e:
+            print(f"last-window provisioner: cannot run {command[0]}: {e}", file=sys.stderr)
+            os._exit(127)
+
+    watchdog = Watchdog(bus, pid, grace, term_timeout)
+    status = {"code": 0}
+    loop = GLib.MainLoop()
+
+    def child_exited(_pid, wait_status):
+        status["code"] = os.waitstatus_to_exitcode(wait_status)
+        # During a kill, the SIGKILL step still runs, for processes the
+        # command left behind.
+        if watchdog.killing and not watchdog.hard_done:
+            watchdog.on_hard_done = loop.quit
+        else:
+            loop.quit()
+
+    def terminated():
+        watchdog.signal_all(tree(pid), signal.SIGTERM)
+        return True
+
+    GLib.child_watch_add(GLib.PRIORITY_DEFAULT, pid, child_exited)
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, terminated)
+    if scripting is not None:
+        dbus.Interface(bus.get_object("org.kde.KWin", f"/Scripting/Script{script_id}"),
+                       "org.kde.kwin.Script").run()
+    loop.run()
+
+    if scripting is not None:
+        try:
+            scripting.unloadScript(plugin)
+        except Exception as e:
+            say(f"unloading the KWin script failed: {e}")
+        os.unlink(script_file)
+    del name
+    code = status["code"]
+    sys.exit(128 - code if code < 0 else code)
+
+
+main()

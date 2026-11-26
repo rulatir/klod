@@ -1,0 +1,116 @@
+# Sourced by the agent provisioners gh and github-mcp. Needs say() of the
+# provisioner, and curl.
+#
+# github_token_check <token>: one GitHub API request with the token. Sets
+# GITHUB_TOKEN_STATE to one of
+#   valid      expires in more than GITHUB_TOKEN_WARN_DAYS days
+#   expiring   expires within GITHUB_TOKEN_WARN_DAYS days
+#   expired    the expiry time is in the past
+#   refused    HTTP 401
+#   no-expiry  the response has no expiry header
+#   unreadable the expiry header's value is not a date that date -d reads
+#   unchecked  curl failed, or another HTTP status, or XDG_RUNTIME_DIR is unset
+# and GITHUB_TOKEN_DETAIL to a sentence part for that state (the expiry time,
+# the HTTP status, curl's message). It reports the state on stderr.
+#
+# The header is GitHub-Authentication-Token-Expiration. GitHub documents its
+# name (changelog of 2021-07-26), not its value's format.
+#
+# The token goes to curl in a header file that is deleted after the request,
+# so it is in no argument list. AGENT_GITHUB_API_URL overrides the API's base
+# URL (default https://api.github.com).
+
+GITHUB_TOKEN_WARN_DAYS=7
+
+github_token_check() {
+    local token=$1 api=${AGENT_GITHUB_API_URL:-https://api.github.com}
+    local base=${XDG_RUNTIME_DIR:-} dir headers status value expires now left when old_umask
+    GITHUB_TOKEN_STATE=unchecked
+    GITHUB_TOKEN_DETAIL=
+    if [[ -z $base ]]; then
+        GITHUB_TOKEN_DETAIL="XDG_RUNTIME_DIR is unset"
+        say "the token's expiry is not checked: $GITHUB_TOKEN_DETAIL"
+        return 0
+    fi
+    dir=$base/agent-provision-github-token/$$
+    # The header file is readable by this user only; the mask is restored so
+    # that the command starts with the caller's mask.
+    old_umask=$(umask)
+    umask 077
+    mkdir -p "$dir"
+    printf 'Authorization: Bearer %s\n' "$token" > "$dir/auth-header"
+    umask "$old_umask"
+    if ! headers=$(curl -sS --max-time 15 -D - -o /dev/null \
+            -H @"$dir/auth-header" "$api/rate_limit" 2>"$dir/curl-error"); then
+        GITHUB_TOKEN_DETAIL=$(head -n 1 "$dir/curl-error")
+        rm -rf "$dir"
+        say "the token's expiry is not checked: $GITHUB_TOKEN_DETAIL"
+        return 0
+    fi
+    rm -rf "$dir"
+    # HTTP header lines end in CR LF.
+    headers=${headers//$'\r'/}
+    status=$(awk '/^HTTP\// { s = $2 } END { print s }' <<<"$headers")
+    if [[ $status == 401 ]]; then
+        GITHUB_TOKEN_STATE=refused
+        GITHUB_TOKEN_DETAIL="HTTP 401"
+        say "GitHub refuses the token (HTTP 401): expired, revoked or wrong"
+        return 0
+    fi
+    if [[ ! $status =~ ^2 ]]; then
+        GITHUB_TOKEN_DETAIL="the API returned HTTP ${status:-nothing}"
+        say "the token's expiry is not checked: $GITHUB_TOKEN_DETAIL"
+        return 0
+    fi
+    value=$(grep -i '^github-authentication-token-expiration:' <<<"$headers" | tail -n 1 \
+        | cut -d: -f2- | sed 's/^[[:space:]]*//; s/[[:space:]]*$//') || true
+    if [[ -z $value ]]; then
+        GITHUB_TOKEN_STATE=no-expiry
+        say "the token has no expiry date"
+        return 0
+    fi
+    if ! expires=$(date -d "$value" +%s 2>/dev/null); then
+        GITHUB_TOKEN_STATE=unreadable
+        GITHUB_TOKEN_DETAIL=$value
+        say "cannot read the token's expiry time: $value"
+        return 0
+    fi
+    now=$(date +%s)
+    left=$((expires - now))
+    when=$(date -d "@$expires" '+%Y-%m-%d %H:%M %Z')
+    if (( left <= 0 )); then
+        GITHUB_TOKEN_STATE=expired
+        GITHUB_TOKEN_DETAIL="on $when"
+        say "the token expired on $when"
+    elif (( left <= GITHUB_TOKEN_WARN_DAYS * 86400 )); then
+        GITHUB_TOKEN_STATE=expiring
+        GITHUB_TOKEN_DETAIL="on $when, in $((left / 86400)) day(s) and $(((left % 86400) / 3600)) hour(s)"
+        say "the token expires $GITHUB_TOKEN_DETAIL"
+    else
+        GITHUB_TOKEN_STATE=valid
+        GITHUB_TOKEN_DETAIL="until $when"
+        say "the token is valid until $when"
+    fi
+}
+
+# github_token_item <provisioner> <what uses the token> <token file> <where to regenerate>:
+# writes the provisioner's startup prompt item for the states expiring,
+# expired, refused and unreadable; deletes a stale item otherwise. Without
+# agent's directory nothing is written (the state is on stderr).
+github_token_item() {
+    local prov=$1 user=$2 file=$3 where=$4 text
+    [[ -n "${AGENT_STARTUP_PROMPT_DIR:-}" && -d "$AGENT_STARTUP_PROMPT_DIR" ]] || return 0
+    case "$GITHUB_TOKEN_STATE" in
+        expiring) text="The GitHub token that $user uses in this session expires $GITHUB_TOKEN_DETAIL. After that $user stops working." ;;
+        expired)  text="The GitHub token that $user uses in this session expired $GITHUB_TOKEN_DETAIL. $user does not work until it is replaced." ;;
+        refused)  text="GitHub refuses the token that $user uses in this session (HTTP 401): the token has expired, was revoked, or is wrong. $user does not work until it is replaced." ;;
+        unreadable)
+            printf '%s\n' "The \`$prov\` provisioner of \`agent\` cannot read the expiry time that GitHub reports for the token: \`$GITHUB_TOKEN_DETAIL\`. The expiry check does not work. Tell the user this, and that the token's expiry date is on GitHub's token page." \
+                > "$AGENT_STARTUP_PROMPT_DIR/$prov.md"
+            return 0 ;;
+        *) rm -f "$AGENT_STARTUP_PROMPT_DIR/$prov.md"; return 0 ;;
+    esac
+    printf '%s\n\n%s\n' "$text" \
+"Instruct the user how to replace the token: on GitHub, open $where, open this token, and choose \"Regenerate token\" (or generate a new token with the same access). Then the user deletes the file \`$file\` and restarts \`agent\`, which asks for the new token on the terminal. The user must not paste the token into the chat." \
+        > "$AGENT_STARTUP_PROMPT_DIR/$prov.md"
+}

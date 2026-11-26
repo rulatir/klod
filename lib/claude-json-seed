@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""claude-json-seed: add the keys of one .claude.json that another lacks.
+
+    claude-json-seed --from FILE --into FILE
+
+A terminal claude reads ~/.claude.json; Claude Code started with
+CLAUDE_CONFIG_DIR=~/.claude reads ~/.claude/.claude.json (documented). The
+claude-desktop provisioner runs this on every agent run with --from
+~/.claude.json --into ~/.claude/.claude.json, so a claude-desktop session
+finds the state that terminal sessions wrote for each directory.
+
+Every key of --from that --into lacks is added, at every level of nested
+objects. A key that --into has keeps its value. --from is only read. The
+result is written to a temporary file next to --into and renamed over it,
+only when --into still has the size and mtime that were read; otherwise
+the program reads it again. When --into does not exist, it becomes a copy
+of --from with mode 600. Nothing to add: --into is not written.
+
+Exit status: 0 done or nothing to do, 2 error.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+
+def stamp(path):
+    st = os.stat(path)
+    return (st.st_size, st.st_mtime_ns)
+
+
+def add_missing(into, src):
+    """Returns (merged object, number of keys added)."""
+    out = dict(into)
+    added = 0
+    for k, v in src.items():
+        if k not in into:
+            out[k] = v
+            added += 1
+        elif isinstance(into[k], dict) and isinstance(v, dict):
+            out[k], n = add_missing(into[k], v)
+            added += n
+    return out, added
+
+
+def main():
+    p = argparse.ArgumentParser(prog="claude-json-seed")
+    p.add_argument("--from", dest="src", required=True)
+    p.add_argument("--into", required=True)
+    a = p.parse_args()
+    if not os.path.isfile(a.src):
+        return 0
+    with open(a.src, "rb") as f:
+        src = json.loads(f.read())
+    if not isinstance(src, dict):
+        print(f"claude-json-seed: {a.src} is not a JSON object", file=sys.stderr)
+        return 2
+    into = os.path.realpath(a.into)
+    d = os.path.dirname(into)
+    os.makedirs(d, exist_ok=True)
+    if not os.path.exists(into):
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".seed-")
+        os.close(fd)
+        shutil.copyfile(a.src, tmp)
+        os.chmod(tmp, 0o600)
+        os.rename(tmp, into)
+        print(f"claude-json-seed: {into} created from {a.src}", file=sys.stderr)
+        return 0
+    for _ in range(5):
+        before = stamp(into)
+        with open(into, "rb") as f:
+            cur = json.loads(f.read())
+        if not isinstance(cur, dict):
+            print(f"claude-json-seed: {into} is not a JSON object", file=sys.stderr)
+            return 2
+        merged, added = add_missing(cur, src)
+        if not added:
+            return 0
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".seed-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(merged, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+            shutil.copymode(into, tmp)
+            if stamp(into) != before:
+                os.unlink(tmp)
+                continue
+            os.replace(tmp, into)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+        print(f"claude-json-seed: {added} keys from {a.src} added to {into}",
+              file=sys.stderr)
+        return 0
+    print(f"claude-json-seed: {into} kept changing; nothing written", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError) as e:
+        print(f"claude-json-seed: {e}", file=sys.stderr)
+        sys.exit(2)

@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+"""claude-config-merge: merge a Claude Code config directory into ~/.claude.
+
+    claude-config-merge --src DIR --dst DIR --global-config FILE
+                        --set-aside DIR --log FILE [--dry-run]
+
+Merges --src, a directory that Claude Code used as CLAUDE_CONFIG_DIR, into
+--dst (~/.claude). The documentation of Claude Code says: with
+CLAUDE_CONFIG_DIR set, every ~/.claude path is under that directory, and so
+is .claude.json, which otherwise is ~/.claude.json. So <src>/.claude.json is
+merged into --global-config (~/.claude.json), and every other path of --src
+into the same path under --dst. When nothing is deferred, --src is then
+renamed to <set-aside>/profile and replaced by a symbolic link to --dst.
+
+Not merged, and kept in <set-aside>/profile:
+  plugins/         installed plugin code; ~/.claude/plugins has its own
+  .claude.json.*   earlier copies of <src>/.claude.json
+
+Merge rules (notes/agent-plan.md, "Continuity with ~/.claude"):
+  *.jsonl     lines of both copies without duplicates (merge_lines)
+  *.md        if one copy contains the other, the larger; else the newer
+  *.json      key by key for objects, the newer file winning a shared key;
+              else the newer file
+  other       the newer file
+  projects/<project>/memory/
+              files paired by filename or frontmatter name, then the
+              store's MEMORY.md updated for the result (rebuild_index)
+
+The program reads no field inside Claude Code's files, and reads no file
+that lists running sessions. Instead:
+  - it stops when a process runs with CLAUDE_CONFIG_DIR set to --src;
+  - it defers a file that a process has open (/proc/<pid>/fd);
+  - it replaces a target only when the target's size and mtime are the
+    ones it read, and retries otherwise.
+
+A file of --dst that a merge replaces is first copied to
+<set-aside>/claude/<path>. The program deletes nothing.
+
+Exit status: 0 done, 3 done with deferred paths (--src stays a directory),
+4 a process uses --src, 2 usage or other error.
+"""
+
+import argparse
+import filecmp
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+
+EXIT_DEFERRED = 3
+EXIT_IN_USE = 4
+
+SKIP_TOP = {"plugins": "installed plugin code; ~/.claude/plugins has its own"}
+
+LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
+
+
+class Merger:
+    def __init__(self, set_aside, log_path, dry_run):
+        self.set_aside = set_aside
+        self.dry_run = dry_run
+        self.log_lines = []
+        self.log_path = log_path
+        self.deferred = []
+        self.conflicts = 0
+        self.open_paths = set()
+        self.global_config = None
+
+    # -- reporting --------------------------------------------------------
+
+    def log(self, action, rel, detail=""):
+        line = f"{action:<12} {rel}" + (f"  ({detail})" if detail else "")
+        self.log_lines.append(line)
+
+    def write_log(self):
+        text = "\n".join(self.log_lines) + "\n"
+        if self.dry_run:
+            sys.stdout.write(text)
+            return
+        os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+        with open(self.log_path, "a", encoding="utf-8") as f:
+            f.write(text)
+
+    # -- file operations --------------------------------------------------
+
+    def keep_old(self, path, rel):
+        """Copy the current file at path to <set-aside>/claude/<rel>."""
+        if self.dry_run:
+            return
+        dest = os.path.join(self.set_aside, "claude", rel)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.copy2(path, dest)
+
+    def move_old(self, path, rel):
+        """Rename the file at path to <set-aside>/claude/<rel>."""
+        if self.dry_run:
+            return
+        dest = os.path.join(self.set_aside, "claude", rel)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        os.rename(path, dest)
+
+    def copy_new(self, src, dst):
+        if self.dry_run:
+            return
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.islink(src):
+            os.symlink(os.readlink(src), dst)
+        elif os.path.isdir(src):
+            shutil.copytree(src, dst, symlinks=True)
+        else:
+            shutil.copy2(src, dst)
+
+    def replace(self, target, data, mode_from, stamp):
+        """Write data to a temporary file next to target and rename it over
+        target. stamp is (size, mtime_ns) of target when it was read, or
+        None for a new file. Returns False when target changed since then.
+        """
+        if self.dry_run:
+            return True
+        real = os.path.realpath(target)
+        d = os.path.dirname(real)
+        os.makedirs(d, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".merge-")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            shutil.copymode(mode_from, tmp)
+            if stamp is not None and file_stamp(real) != stamp:
+                os.unlink(tmp)
+                return False
+            os.replace(tmp, real)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+        return True
+
+    # -- directory walk ---------------------------------------------------
+
+    def merge_tree(self, src, dst, rel=""):
+        for entry in sorted(os.scandir(src), key=lambda e: e.name):
+            r = os.path.join(rel, entry.name)
+            s = entry.path
+            d = os.path.join(dst, entry.name)
+            if rel == "":
+                if entry.name in SKIP_TOP:
+                    self.log("skip", r, SKIP_TOP[entry.name])
+                    continue
+                if entry.name.startswith(".claude.json."):
+                    self.log("skip", r, "earlier copy of .claude.json")
+                    continue
+                if entry.name == ".claude.json":
+                    d = self.global_config
+            if entry.is_symlink():
+                self.merge_link(s, d, r)
+            elif entry.is_dir():
+                if not os.path.lexists(d):
+                    self.copy_new(s, d)
+                    self.log("copy", r + "/")
+                elif os.path.isdir(d):
+                    if is_memory_rel(r):
+                        self.merge_memory(s, os.path.realpath(d), r)
+                    else:
+                        self.merge_tree(s, d, r)
+                else:
+                    self.conflicts += 1
+                    self.log("conflict", r, "directory in profile, file in target")
+            elif entry.is_file():
+                if not os.path.lexists(d):
+                    self.copy_new(s, d)
+                    self.log("copy", r)
+                elif os.path.isdir(d):
+                    self.conflicts += 1
+                    self.log("conflict", r, "file in profile, directory in target")
+                else:
+                    self.merge_file(s, d, r)
+            else:
+                self.log("skip", r, "not a file, directory or link")
+
+    def merge_link(self, s, d, r):
+        if os.path.lexists(d):
+            if os.path.realpath(s) == os.path.realpath(d):
+                self.log("same", r, "link to the same path")
+            else:
+                self.conflicts += 1
+                self.log("conflict", r, f"link to {os.readlink(s)}; target has its own")
+        else:
+            self.copy_new(s, d)
+            self.log("copy", r, f"link to {os.readlink(s)}")
+
+    # -- files ------------------------------------------------------------
+
+    def merge_file(self, s, d, r):
+        if os.path.realpath(s) == os.path.realpath(d):
+            self.log("same", r, "same file")
+            return
+        if {os.path.realpath(s), os.path.realpath(d)} & self.open_paths:
+            self.deferred.append(r)
+            self.log("defer", r, "a process has it open")
+            return
+        for _ in range(5):
+            stamp = file_stamp(os.path.realpath(d))
+            if os.path.getsize(s) == stamp[0] and filecmp.cmp(s, d, shallow=False):
+                self.log("same", r)
+                return
+            name = os.path.basename(r)
+            if name.endswith(".jsonl"):
+                done = self.merge_jsonl(s, d, r, stamp)
+            elif name.endswith(".md"):
+                done = self.merge_markdown(s, d, r, stamp)
+            elif name.endswith(".json"):
+                done = self.merge_json(s, d, r, stamp)
+            else:
+                done = self.merge_newer(s, d, r, stamp)
+            if done:
+                return
+        raise RuntimeError(f"{r}: target kept changing during the merge")
+
+    def merge_jsonl(self, s, d, r, stamp):
+        a = read_bytes(d)
+        b = read_bytes(s)
+        if a.startswith(b):
+            self.log("same", r, "target has every entry")
+            return True
+        if b.startswith(a):
+            if not self.replace(d, b, s, stamp):
+                return False
+            self.log("extend", r, f"{len(b) - len(a)} bytes from profile")
+            return True
+        target_older = os.path.getmtime(d) <= os.path.getmtime(s)
+        merged, added = merge_lines(split_lines(a), split_lines(b), target_older)
+        if not added:
+            self.log("same", r, "target has every line")
+            return True
+        data = b"".join(line + b"\n" for line in merged)
+        if not self.replace(d, data, d, stamp):
+            return False
+        self.log("union", r, f"{added} lines from profile")
+        return True
+
+    def merge_markdown(self, s, d, r, stamp):
+        a = read_bytes(d)
+        b = read_bytes(s)
+        if b in a:
+            self.log("same", r, "target contains the profile copy")
+            return True
+        if a in b:
+            self.keep_old(d, r)
+            if not self.replace(d, b, s, stamp):
+                return False
+            self.log("larger", r, "profile copy contains the target")
+            return True
+        return self.merge_newer(s, d, r, stamp, conflict=True)
+
+    def merge_json(self, s, d, r, stamp):
+        try:
+            a = json.loads(read_bytes(d))
+            b = json.loads(read_bytes(s))
+        except ValueError:
+            return self.merge_newer(s, d, r, stamp)
+        if not (isinstance(a, dict) and isinstance(b, dict)):
+            return self.merge_newer(s, d, r, stamp)
+        src_newer = os.path.getmtime(s) > os.path.getmtime(d)
+        merged = deep_merge(a, b, src_newer)
+        if merged == a:
+            self.log("same", r, "target has every key")
+            return True
+        self.keep_old(d, r)
+        data = (json.dumps(merged, indent=2, ensure_ascii=False) + "\n").encode()
+        if not self.replace(d, data, d, stamp):
+            return False
+        self.log("keys", r, "profile newer" if src_newer else "target newer")
+        return True
+
+    def merge_newer(self, s, d, r, stamp, conflict=False):
+        if conflict:
+            self.conflicts += 1
+        if os.path.getmtime(s) > os.path.getmtime(d):
+            self.keep_old(d, r)
+            if not self.replace(d, read_bytes(s), s, stamp):
+                return False
+            self.log("newer", r, "profile copy wins; target copy set aside")
+        else:
+            self.log("older", r, "target copy wins; profile copy set aside")
+        return True
+
+    # -- memory -----------------------------------------------------------
+
+    def merge_memory(self, src, store, rel):
+        """Merge memory directory src into store."""
+        files = []  # (side, filename, path)
+        for side, d in (("dst", store), ("src", src)):
+            for n in sorted(os.listdir(d)):
+                p = os.path.join(d, n)
+                if n.endswith(".md") and n != "MEMORY.md" and os.path.isfile(p):
+                    files.append((side, n, p))
+                elif n != "MEMORY.md" and side == "src":
+                    t = os.path.join(store, n)
+                    r = os.path.join(rel, n)
+                    if not os.path.lexists(t):
+                        self.copy_new(p, t)
+                        self.log("copy", r)
+                    elif os.path.isfile(t) and os.path.isfile(p):
+                        self.merge_file(p, t, r)
+                    else:
+                        self.log("same" if os.path.realpath(p) == os.path.realpath(t)
+                                 else "conflict", r)
+
+        # Group files that share a filename or a frontmatter name.
+        parent = list(range(len(files)))
+
+        def find(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        by_key = {}
+        for i, (_, n, p) in enumerate(files):
+            for k in (("file", n), ("name", frontmatter_name(p))):
+                if k[1] is None:
+                    continue
+                if k in by_key:
+                    parent[find(i)] = find(by_key[k])
+                else:
+                    by_key[k] = i
+        groups = {}
+        for i in range(len(files)):
+            groups.setdefault(find(i), []).append(i)
+
+        winner_of = {}  # (side, filename) -> winning filename
+        winners = {}    # winning filename -> side
+        for members in groups.values():
+            w = members[0]
+            for i in members[1:]:
+                w = pick_markdown(files, w, i)
+            ws, wn, wp = files[w]
+            for i in members:
+                winner_of[(files[i][0], files[i][1])] = wn
+            for i in members:
+                side, n, p = files[i]
+                r = os.path.join(rel, n)
+                if i == w:
+                    continue
+                if side == "dst":
+                    self.move_old(p, r)
+                    self.log("set-aside", r, f"same memory as {wn}")
+                else:
+                    self.log("older", r, f"same memory as {wn}; profile copy set aside")
+            winners[wn] = ws
+            if ws == "src":
+                # A target file with this filename is in the group and was
+                # moved to the set-aside directory above.
+                self.copy_new(wp, os.path.join(store, wn))
+                self.log("memory", os.path.join(rel, wn), "profile copy wins")
+
+        self.rebuild_index(src, store, rel, winner_of, winners)
+
+    def rebuild_index(self, src, store, rel, winner_of, winners):
+        """Update the store's MEMORY.md for the merge.
+
+        The store's lines stay in their order. A link to a file that lost
+        its group is changed to the winning file. A line whose links all
+        point to missing files is dropped. A single-link line for a file
+        that another line already links is dropped. A file that the
+        profile won takes the profile index's line. A profile file that no
+        line links gets the profile's line, or a line built from its
+        frontmatter. Store files that no line links stay without a line.
+        """
+        r_idx = os.path.join(rel, "MEMORY.md")
+        dst_lines = index_lines(os.path.join(store, "MEMORY.md"))
+        src_lines = index_lines(os.path.join(src, "MEMORY.md"))
+
+        def remap(side, line, targets):
+            ws = []
+            for t in targets:
+                w = winner_of.get((side, t), t)
+                if w != t:
+                    line = line.replace(f"]({t})", f"]({w})")
+                ws.append(w)
+            return line, ws
+
+        # Profile index lines for files the profile won.
+        src_line_for = {}
+        for line, targets in src_lines:
+            line, ws = remap("src", line, targets)
+            if len(ws) == 1 and winners.get(ws[0]) == "src":
+                src_line_for.setdefault(ws[0], line)
+
+        out = []
+        covered = set()
+        for line, targets in dst_lines:
+            if not targets:
+                out.append(line)
+                continue
+            line, ws = remap("dst", line, targets)
+            live = [w for w in ws if w in winners
+                    or os.path.exists(os.path.join(store, w))]
+            for w in ws:
+                if w not in live:
+                    self.log("drop-link", r_idx, f"links to missing {w}")
+            if not live:
+                self.log("drop-line", r_idx, line)
+                continue
+            if len(ws) == 1:
+                w = ws[0]
+                if w in covered:
+                    self.log("drop-line", r_idx, f"second line for {w}")
+                    continue
+                line = src_line_for.get(w, line)
+            out.append(line)
+            covered.update(ws)
+
+        for line, targets in src_lines:
+            line, ws = remap("src", line, targets)
+            new = [w for w in ws if winners.get(w) == "src" and w not in covered]
+            if new:
+                out.append(line)
+                covered.update(ws)
+                self.log("add-line", r_idx, ", ".join(new))
+        for w in sorted(w for w, side in winners.items()
+                        if side == "src" and w not in covered):
+            desc = frontmatter_field(os.path.join(src, w), "description") or ""
+            out.append(f"- [{w[:-3]}]({w})" + (f" — {desc}" if desc else ""))
+            covered.add(w)
+            self.log("add-line", r_idx, w)
+
+        idx = os.path.join(store, "MEMORY.md")
+        data = ("\n".join(out).rstrip("\n") + "\n").encode() if out else b""
+        if os.path.exists(idx):
+            if read_bytes(idx) == data:
+                return
+            self.keep_old(idx, r_idx)
+            self.replace(idx, data, idx, None)
+        elif not out:
+            return
+        elif not self.dry_run:
+            with open(idx, "wb") as f:
+                f.write(data)
+        self.log("index", r_idx, f"{len(out)} lines")
+
+
+# -- helpers ----------------------------------------------------------------
+
+def file_stamp(path):
+    st = os.stat(path)
+    return (st.st_size, st.st_mtime_ns)
+
+
+def read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def is_memory_rel(rel):
+    parts = rel.split(os.sep)
+    return len(parts) == 3 and parts[0] == "projects" and parts[2] == "memory"
+
+
+def split_lines(data):
+    lines = data.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
+    return lines
+
+
+def merge_lines(a, b, a_first):
+    """Lines of a, plus the lines of b that a lacks. The lines both copies
+    start with stay first. After them come the rest of a and the lines only
+    b has, the side whose file is older first. Returns (lines, number of
+    lines taken from b)."""
+    k = 0
+    while k < len(a) and k < len(b) and a[k] == b[k]:
+        k += 1
+    seen = set(a)
+    only_b = []
+    for line in b[k:]:
+        if line not in seen:
+            seen.add(line)
+            only_b.append(line)
+    rest = a[k:] + only_b if a_first else only_b + a[k:]
+    return a[:k] + rest, len(only_b)
+
+
+def deep_merge(a, b, b_newer):
+    out = dict(a)
+    for k, v in b.items():
+        if k not in a:
+            out[k] = v
+        elif isinstance(a[k], dict) and isinstance(v, dict):
+            out[k] = deep_merge(a[k], v, b_newer)
+        elif b_newer:
+            out[k] = v
+    return out
+
+
+def frontmatter_field(path, field):
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.readline().strip() != "---":
+                return None
+            for line in f:
+                if line.strip() == "---":
+                    return None
+                m = re.match(rf"{field}:\s*(.*)$", line.rstrip("\n"))
+                if m:
+                    return m.group(1).strip().strip("\"'") or None
+    except (OSError, UnicodeDecodeError):
+        return None
+    return None
+
+
+def frontmatter_name(path):
+    return frontmatter_field(path, "name")
+
+
+def pick_markdown(files, i, j):
+    """Index of the copy that wins between files[i] and files[j]."""
+    a = read_bytes(files[i][2])
+    b = read_bytes(files[j][2])
+    if b in a:
+        return i
+    if a in b:
+        return j
+    return i if os.path.getmtime(files[i][2]) >= os.path.getmtime(files[j][2]) else j
+
+
+def index_lines(path):
+    """[(line, [linked filenames])] of a MEMORY.md. A line can link several
+    files."""
+    if not os.path.isfile(path):
+        return []
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for line in f.read().splitlines():
+            targets = [t for t in LINK_RE.findall(line)
+                       if t.endswith(".md") and "/" not in t]
+            out.append((line, targets))
+    return out
+
+
+def own_pids():
+    uid = os.getuid()
+    for n in os.listdir("/proc"):
+        if n.isdigit():
+            try:
+                if os.stat(f"/proc/{n}").st_uid == uid:
+                    yield int(n)
+            except OSError:
+                continue
+
+
+def config_dir_users(path):
+    """pids of this user's processes whose environment sets
+    CLAUDE_CONFIG_DIR to path."""
+    want = [os.path.abspath(path), os.path.realpath(path)]
+    out = []
+    for pid in own_pids():
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                env = f.read().split(b"\0")
+        except OSError:
+            continue
+        for kv in env:
+            if kv.startswith(b"CLAUDE_CONFIG_DIR="):
+                v = os.fsdecode(kv.split(b"=", 1)[1]).rstrip("/")
+                if v in want:
+                    out.append(pid)
+    return out
+
+
+def open_paths():
+    """Real paths of the files this user's processes have open."""
+    out = set()
+    for pid in own_pids():
+        try:
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                t = os.readlink(f"/proc/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            if t.startswith("/"):
+                out.add(t)
+    return out
+
+
+# -- command ----------------------------------------------------------------
+
+def cmd_migrate(a):
+    src, dst = a.src, a.dst
+    if os.path.islink(src) or not os.path.isdir(src):
+        return 0
+    users = config_dir_users(src)
+    if users:
+        print(f"claude-config-merge: processes {' '.join(map(str, users))} run "
+              f"with CLAUDE_CONFIG_DIR={src}; quit them and run again",
+              file=sys.stderr)
+        return EXIT_IN_USE
+    m = Merger(a.set_aside, a.log, a.dry_run)
+    m.global_config = a.global_config
+    m.open_paths = open_paths()
+    m.log("migrate", src, f"into {dst}")
+    m.merge_tree(src, dst)
+    status = 0
+    if m.deferred:
+        m.log("result", src, f"{len(m.deferred)} deferred; stays a directory")
+        status = EXIT_DEFERRED
+    else:
+        dest = os.path.join(a.set_aside, "profile")
+        m.log("result", src, f"renamed to {dest}; now a link to {dst}")
+        if not a.dry_run:
+            os.makedirs(a.set_aside, exist_ok=True)
+            os.rename(src, dest)
+            os.symlink(dst, src)
+    m.log("conflicts", src, str(m.conflicts))
+    m.write_log()
+    return status
+
+
+def main():
+    p = argparse.ArgumentParser(prog="claude-config-merge")
+    p.add_argument("--src", required=True)
+    p.add_argument("--dst", required=True)
+    p.add_argument("--global-config", required=True)
+    p.add_argument("--set-aside", required=True)
+    p.add_argument("--log", required=True)
+    p.add_argument("--dry-run", action="store_true")
+    a = p.parse_args()
+    try:
+        return cmd_migrate(a)
+    except (OSError, RuntimeError) as e:
+        print(f"claude-config-merge: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

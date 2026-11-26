@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# github-mcp [--server=<command>] [--bridge=<command>] [--toolsets=<list>]
+#            -- <command> [args...]
+#
+# agent provisioner. Gives <command> read-only access to GitHub through
+# GitHub's MCP server, without giving it the token.
+#
+# It starts two processes outside the sandbox:
+# - <server> (default github-mcp-server, github.com/github/github-mcp-server)
+#   as `stdio --read-only --toolsets=<list>`, with the token in its
+#   environment (GITHUB_PERSONAL_ACCESS_TOKEN). --read-only removes every
+#   tool that changes something on GitHub.
+# - <bridge> (default supergateway, github.com/supercorp-ai/supergateway),
+#   which starts the server and serves it as streamable HTTP on a free port
+#   of 127.0.0.1, behind an API key made for this run.
+# It exports to <command>:
+#   AGENT_GITHUB_MCP_URL  http://127.0.0.1:<port>/mcp
+#   AGENT_GITHUB_MCP_KEY  the bridge's API key (it opens only this bridge)
+# and stops both processes when <command> exits. The bridge also stops when
+# this provisioner's process ends for another reason (--exitWithProcess).
+#
+# The session reaches the server through the MCP server entry agent-github:
+#   {"type": "http", "url": "${AGENT_GITHUB_MCP_URL}",
+#    "headers": {"Authorization": "Bearer ${AGENT_GITHUB_MCP_KEY}"}}
+# The provisioner adds it for the project when it does not exist
+# (`claude mcp add-json -s local`).
+#
+# The token is the file $AGENT_SECRETS_DIR/github-mcp.token
+# (lib/agent-secret): a classic personal access token with the scope `repo`
+# reads everything the user's account reads. When the file does not exist,
+# the provisioner asks for the token on the terminal. The token is in the
+# environment of the bridge and the server, in no argument list, and not in
+# <command>'s environment. klod denies a sandboxed process ptrace access to
+# processes outside, so it cannot read that environment.
+#
+# Token expiry: as in the gh provisioner (lib/github-token-check); the
+# startup prompt item is github-mcp.md. When the server does not answer, the
+# item github-mcp.server.md says so and names the log.
+#
+# When github-mcp-server or supergateway is not installed, the provisioner
+# installs it, asking on the terminal first (lib/agent-install): the
+# distribution's package, then the AUR, then the project's release archive
+# into agent's tools directory. --server and --bridge name a program that is
+# installed already and switch that off.
+#
+# <list> defaults to repos,issues,pull_requests,actions,dependabot.
+# Per-run files: $XDG_RUNTIME_DIR/agent-provision-github-mcp/<pid>/ (API key
+# file, bridge.log), removed on exit.
+
+set -euo pipefail
+
+SERVER=
+BRIDGE=
+# Versions that step 5 of lib/agent-install downloads.
+SERVER_VERSION=2.2.0
+BRIDGE_VERSION=4.2.2
+TOOLSETS=repos,issues,pull_requests,actions,dependabot
+
+say() { printf '[%s] github-mcp provisioner: %s\n' "$(date +%T)" "$*" >&2; }
+die() { say "ERROR: $*"; exit 1; }
+
+while [[ $# -gt 0 && "$1" != "--" ]]; do
+    case "$1" in
+        --server=*) SERVER=${1#*=} ;;
+        --bridge=*) BRIDGE=${1#*=} ;;
+        --toolsets=*) TOOLSETS=${1#*=} ;;
+        # The setting's name only: its value may be a token.
+        *) die "unknown setting ${1%%=*}" ;;
+    esac
+    shift
+done
+[[ $# -ge 2 && "$1" == "--" ]] \
+    || die "usage: github-mcp [--server=...] [--bridge=...] [--toolsets=...] -- <command> [args...]"
+shift
+[[ $TOOLSETS =~ ^[a-z_]+(,[a-z_]+)*$ ]] || die "toolsets must be names separated by commas: $TOOLSETS"
+command -v curl >/dev/null || die "curl is not installed"
+
+LIB=${AGENT_LIB_DIR:-$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../lib}
+source "$LIB/agent-secret"
+source "$LIB/github-token-check"
+source "$LIB/agent-install"
+
+# A program named by a setting must exist. The default programs are
+# installed when they are missing (lib/agent-install).
+if [[ -n $SERVER ]]; then
+    command -v "$SERVER" >/dev/null || die "the MCP server $SERVER is not installed"
+    SERVER=$(command -v "$SERVER")
+else
+    agent_install github-mcp-server "$SERVER_VERSION" \
+        "https://github.com/github/github-mcp-server/releases/download/v$SERVER_VERSION/github-mcp-server_Linux_$(uname -m).tar.gz" \
+        "https://github.com/github/github-mcp-server/releases/download/v$SERVER_VERSION/github-mcp-server_${SERVER_VERSION}_checksums.txt" \
+        github-mcp-server-bin github-mcp-server
+    SERVER=$AGENT_PROGRAM
+fi
+if [[ -n $BRIDGE ]]; then
+    command -v "$BRIDGE" >/dev/null || die "the bridge $BRIDGE is not installed"
+    BRIDGE=$(command -v "$BRIDGE")
+else
+    case "$(uname -m)" in
+        x86_64) bridge_arch=x64 ;;
+        aarch64) bridge_arch=arm64 ;;
+        *) die "no supergateway release for $(uname -m); install it and name it with the setting bridge" ;;
+    esac
+    agent_install supergateway "$BRIDGE_VERSION" \
+        "https://github.com/supercorp-ai/supergateway/releases/download/v$BRIDGE_VERSION/supergateway-linux-$bridge_arch.tar.gz" \
+        "https://github.com/supercorp-ai/supergateway/releases/download/v$BRIDGE_VERSION/SHA256SUMS"
+    BRIDGE=$AGENT_PROGRAM
+fi
+[[ $SERVER != *[[:space:]]* ]] || die "the path of the MCP server has a space: $SERVER"
+
+agent_secret_read github-mcp.token "the GitHub token (classic, scope repo) for the read-only MCP server"
+github_token_check "$AGENT_SECRET"
+if [[ $GITHUB_TOKEN_STATE == refused ]] && { : < /dev/tty; } 2>/dev/null; then
+    agent_secret_replace github-mcp.token "a new GitHub token (classic, scope repo)" "GitHub refuses the stored token (HTTP 401)"
+    github_token_check "$AGENT_SECRET"
+fi
+github_token_item github-mcp "the GitHub MCP server" "$(agent_secret_file github-mcp.token)" \
+    "Settings | Developer settings | Personal access tokens | Tokens (classic)"
+
+DIR=${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is unset}/agent-provision-github-mcp/$$
+old_umask=$(umask)
+umask 077
+mkdir -p "$DIR"
+KEY=$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 40)
+[[ ${#KEY} -ge 32 ]] || die "could not make an API key"
+printf '%s\n' "$KEY" > "$DIR/api-key"
+printf 'Authorization: Bearer %s\n' "$KEY" > "$DIR/key-header"
+umask "$old_umask"
+
+PORT=$(python3 -c 'import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])') || die "could not find a free port"
+URL="http://127.0.0.1:$PORT/mcp"
+
+bridge=
+stop() {
+    if [[ -n $bridge ]]; then
+        # The bridge is a session leader (setsid): the signal goes to it and
+        # to the server it started.
+        kill -TERM -- "-$bridge" 2>/dev/null || true
+        wait "$bridge" 2>/dev/null || true
+    fi
+    rm -rf "$DIR"
+}
+trap stop EXIT
+
+say "starting $SERVER (read-only; toolsets $TOOLSETS) behind $BRIDGE on $URL"
+GITHUB_PERSONAL_ACCESS_TOKEN=$AGENT_SECRET setsid "$BRIDGE" \
+    --stdio "$SERVER stdio --read-only --toolsets=$TOOLSETS" \
+    --outputTransport streamableHttp --host 127.0.0.1 --port "$PORT" \
+    --apiKeyFile "$DIR/api-key" --exitWithProcess "$$" \
+    > "$DIR/bridge.log" 2>&1 &
+bridge=$!
+unset AGENT_SECRET
+
+# problem <text>: reports on stderr and as a startup prompt item. The log is
+# copied out of the run's directory, which is removed on exit.
+problem() {
+    local keep=${XDG_RUNTIME_DIR}/agent-provision-github-mcp/last-failure.log
+    cp "$DIR/bridge.log" "$keep" 2>/dev/null || true
+    say "$1; log: $keep"
+    if [[ -n "${AGENT_STARTUP_PROMPT_DIR:-}" && -d "$AGENT_STARTUP_PROMPT_DIR" ]]; then
+        printf '%s\n' "The GitHub MCP server of this session is not available: $1. Tell the user this; the bridge's log is \`$keep\` (outside the sandbox)." \
+            > "$AGENT_STARTUP_PROMPT_DIR/github-mcp.server.md"
+    fi
+}
+
+# Wait until the bridge answers an MCP initialize request, at most 30 s.
+init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"agent-github-mcp","version":"1"}}}'
+code=
+for i in $(seq 1 30); do
+    if ! kill -0 "$bridge" 2>/dev/null; then
+        problem "the bridge $BRIDGE exited at start"
+        bridge=
+        break
+    fi
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST "$URL" \
+        -H @"$DIR/key-header" -H 'Content-Type: application/json' \
+        -H 'Accept: application/json, text/event-stream' -d "$init" 2>/dev/null) || code=
+    [[ $code == 200 ]] && break
+    (( i % 5 == 0 )) && say "waiting for the server: $i of 30 s (last HTTP status: ${code:-none})"
+    sleep 1
+done
+if [[ $code == 200 ]]; then
+    say "the server answers on $URL"
+elif [[ -n $bridge ]]; then
+    problem "the server did not answer an initialize request within 30 s (last HTTP status: ${code:-none})"
+fi
+
+# The session's MCP server entry, added once per project with Claude Code's
+# own command (local scope: this project only, stored in Claude Code's
+# configuration). It names the two variables, not their values, so it is the
+# same for every run.
+ENTRY_NAME=agent-github
+ENTRY='{"type":"http","url":"${AGENT_GITHUB_MCP_URL}","headers":{"Authorization":"Bearer ${AGENT_GITHUB_MCP_KEY}"}}'
+if ! command -v claude >/dev/null 2>&1; then
+    say "claude is not on PATH: the MCP server entry $ENTRY_NAME is not added; add it by hand: $ENTRY"
+elif claude mcp get "$ENTRY_NAME" >/dev/null 2>&1; then
+    say "the MCP server entry $ENTRY_NAME exists"
+elif claude mcp add-json -s local "$ENTRY_NAME" "$ENTRY" > "$DIR/register.log" 2>&1; then
+    say "added the MCP server entry $ENTRY_NAME for $PWD"
+else
+    say "could not add the MCP server entry $ENTRY_NAME: $(head -n 1 "$DIR/register.log")"
+fi
+
+status=0
+AGENT_GITHUB_MCP_URL=$URL AGENT_GITHUB_MCP_KEY=$KEY "$@" || status=$?
+exit "$status"

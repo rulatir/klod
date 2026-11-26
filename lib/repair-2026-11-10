@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""One-off repair of a claude-desktop start without CLAUDE_CONFIG_DIR, which
+the provisioner did on 2026-11-10. Runs once per agent profile.
+
+repair-2026-11-10 --profile-dir DIR --merge PATH -- <command> [args...]
+
+On 2026-11-10 the claude-desktop provisioner started claude-desktop without
+CLAUDE_CONFIG_DIR. The launcher set it to ~/.claude-<profile>, where the
+migrated transcripts were missing. claude-desktop then removed the
+cliSessionId of each sidebar record it resumed, and gave the record a new
+session. This program:
+
+1. merges ~/.claude-<profile> into ~/.claude with lib/claude-config-merge
+   and replaces it with a link to ~/.claude. ~/.claude.json wins every key
+   that ~/.claude-<profile>/.claude.json also sets;
+2. writes back the cliSessionId that claude-desktop removed, for each
+   sidebar record whose removal main.log reports after the profile's
+   migration, when that transcript exists under ~/.claude and the record's
+   current session started after the removal.
+
+Step 2 relies on claude-desktop internals read from the source of
+claude-desktop-extra 4.23118.0-6: the main.log line written by
+clearStaleResumeHandle, and the fields cliSessionId and
+lastAssistantCliSessionId of the record. The program does nothing under any
+other release. It writes $AGENT_PROFILE_DIR/repair-2026-11-10.done when both
+steps finish; a later run then does nothing. It never stops the command:
+every problem is a warning, and a later run tries again.
+"""
+
+import argparse
+import calendar
+import datetime
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+RELEASE = "claude-desktop-extra 4.23118.0-6"
+PACKAGE = "claude-desktop-extra"
+DROP = re.compile(
+    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[info\] \[CCD\] clearStaleResumeHandle "
+    r"session=(local_\S+) reason=(cli_resume_not_found_result|cli_resume_not_found_thrown) "
+    r"dropping cliSessionId=(\S+)(?:\s|$)")
+
+
+def say(msg):
+    print(f"[{time.strftime('%T')}] repair-2026-11-10: {msg}", file=sys.stderr)
+
+
+def installed_release():
+    try:
+        r = subprocess.run(["pacman", "-Q", PACKAGE], capture_output=True, text=True)
+    except OSError:
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def profile_name(cmd):
+    for i, a in enumerate(cmd):
+        if a == "--profile" and i + 1 < len(cmd):
+            return cmd[i + 1]
+        if a.startswith("--profile="):
+            return a.split("=", 1)[1]
+    return os.environ.get("CLAUDE_PROFILE") or None
+
+
+def app_running(user_data_dir):
+    flag = ("--user-data-dir=" + user_data_dir).encode()
+    uid = os.getuid()
+    for n in os.listdir("/proc"):
+        if not n.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{n}").st_uid != uid:
+                continue
+            with open(f"/proc/{n}/cmdline", "rb") as f:
+                if flag in f.read().split(b"\0"):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def migration_time(profile_dir):
+    """Epoch seconds of the profile's first migration, from the log names."""
+    times = []
+    for p in glob.glob(os.path.join(profile_dir, "migration-*Z.log")):
+        m = re.search(r"migration-(\d{8}T\d{6})Z\.log$", p)
+        if m:
+            t = datetime.datetime.strptime(m.group(1), "%Y%m%dT%H%M%S")
+            times.append(calendar.timegm(t.timetuple()))
+    return min(times) if times else None
+
+
+def drops(log_dir):
+    """record id -> (epoch seconds, dropped cliSessionId), the last drop."""
+    out = {}
+    for name in ("main.old.log", "main.log"):
+        p = os.path.join(log_dir, name)
+        if not os.path.isfile(p):
+            continue
+        with open(p, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = DROP.match(line)
+                if m:
+                    # main.log times are local time.
+                    t = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+                    out[m.group(2)] = (t, m.group(4))
+    return out
+
+
+def slug(cwd):
+    return re.sub(r"[^A-Za-z0-9]", "-", cwd)
+
+
+def first_time(transcript):
+    """Epoch seconds of the first timestamped line, or None."""
+    try:
+        with open(transcript, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    ts = json.loads(line).get("timestamp")
+                except ValueError:
+                    continue
+                if isinstance(ts, str):
+                    t = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                    return t.timestamp()
+    except OSError:
+        pass
+    return None
+
+
+def add_missing(target, extra):
+    """target with the keys of extra that target lacks, at every depth."""
+    out = dict(target)
+    for k, v in extra.items():
+        if k not in out:
+            out[k] = v
+        elif isinstance(out[k], dict) and isinstance(v, dict):
+            out[k] = add_missing(out[k], v)
+    return out
+
+
+def merge_claude_json(home, src, set_aside):
+    """Adds the keys of <src>/.claude.json that ~/.claude.json lacks, then
+    moves <src>/.claude.json to the set-aside directory.
+
+    Claude Code wrote <src>/.claude.json on 2026-11-10 with a new userID,
+    machineID and firstStartTime. The newer-wins rule of
+    lib/claude-config-merge would copy those into ~/.claude.json, so
+    ~/.claude.json wins every key that both files set."""
+    s = os.path.join(src, ".claude.json")
+    d = os.path.join(home, ".claude.json")
+    if not os.path.isfile(s):
+        return
+    os.makedirs(os.path.join(set_aside, "claude"), exist_ok=True)
+    try:
+        with open(s, encoding="utf-8") as f:
+            extra = json.load(f)
+        with open(d, encoding="utf-8") as f:
+            target = json.load(f)
+    except (OSError, ValueError) as e:
+        say(f"WARNING: {s} or {d} is not readable JSON ({e}); {s} set aside unmerged")
+        extra = target = None
+    if isinstance(extra, dict) and isinstance(target, dict):
+        merged = add_missing(target, extra)
+        if merged != target:
+            shutil.copy2(d, os.path.join(set_aside, "claude", ".claude.json"))
+            mode = os.stat(d).st_mode & 0o777
+            tmp = d + ".repair-tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(json.dumps(merged, indent=2, ensure_ascii=False) + "\n")
+            os.chmod(tmp, mode)
+            os.replace(tmp, d)
+            say(f"~/.claude.json: added the keys it lacked from {s}")
+    os.replace(s, os.path.join(set_aside, "launcher-claude.json"))
+
+
+def merge_launcher_dir(home, profile, profile_dir, merge):
+    """Step 1. Returns True when ~/.claude-<profile> is a link or absent."""
+    src = os.path.join(home, ".claude-" + profile)
+    if os.path.islink(src) or not os.path.exists(src):
+        return True
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    set_aside = os.path.join(profile_dir, "migration-set-aside", stamp)
+    merge_claude_json(home, src, set_aside)
+    log = os.path.join(profile_dir, f"repair-2026-11-10-merge-{stamp}.log")
+    say(f"merging {src} into ~/.claude; report: {log}")
+    r = subprocess.run([merge, "--src", src, "--dst", os.path.join(home, ".claude"),
+                        "--global-config", os.path.join(home, ".claude.json"),
+                        "--set-aside", set_aside,
+                        "--log", log])
+    if r.returncode == 0:
+        say(f"merged; {src} is now a link to ~/.claude")
+        return True
+    say(f"WARNING: merge of {src} stopped (status {r.returncode}); a later run tries again")
+    return False
+
+
+def write_record(path, record, backup_dir):
+    os.makedirs(backup_dir, exist_ok=True)
+    shutil.copy2(path, os.path.join(backup_dir, os.path.basename(path)))
+    mode = os.stat(path).st_mode & 0o777
+    tmp = path + ".repair-tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(record, f, ensure_ascii=False, separators=(",", ":"))
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def repair_records(home, app_dir, profile_dir):
+    """Step 2. Returns True when every record is repaired or needs nothing."""
+    since = migration_time(profile_dir)
+    if since is None:
+        return True
+    found = drops(os.path.join(app_dir, "logs"))
+    backup_dir = os.path.join(profile_dir, "repair-2026-11-10-records")
+    done = True
+    for path in sorted(glob.glob(os.path.join(app_dir, "claude-code-sessions", "*", "*", "local_*.json"))):
+        rid = os.path.basename(path)[:-len(".json")]
+        if rid not in found:
+            continue
+        t, dropped = found[rid]
+        if t < since:
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                rec = json.load(f)
+        except (OSError, ValueError) as e:
+            say(f"WARNING: cannot read {path}: {e}")
+            done = False
+            continue
+        cur = rec.get("cliSessionId")
+        if cur == dropped or not isinstance(rec.get("cwd"), str):
+            continue
+        proj = os.path.join(home, ".claude", "projects", slug(rec["cwd"]))
+        if not os.path.isfile(os.path.join(proj, dropped + ".jsonl")):
+            say(f"WARNING: {rid}: transcript {dropped} is not in {proj}; not repaired")
+            done = False
+            continue
+        if cur is not None:
+            started = first_time(os.path.join(proj, cur + ".jsonl"))
+            if started is None or started < t - 60:
+                say(f"{rid}: session {cur} did not start after the removal of {dropped}; not changed")
+                continue
+        rec["cliSessionId"] = dropped
+        if rec.get("lastAssistantCliSessionId") == cur:
+            rec["lastAssistantCliSessionId"] = dropped
+        write_record(path, rec, backup_dir)
+        say(f"{rid}: cliSessionId {cur} -> {dropped}; old record in {backup_dir}")
+    return done
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--profile-dir", required=True)
+    p.add_argument("--merge", required=True)
+    p.add_argument("cmd", nargs=argparse.REMAINDER)
+    a = p.parse_args()
+    cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+
+    marker = os.path.join(a.profile_dir, "repair-2026-11-10.done")
+    if os.path.exists(marker):
+        return 0
+    release = installed_release()
+    if release != RELEASE:
+        say(f"installed release is {release!r}, not {RELEASE!r}; nothing done")
+        return 0
+    profile = profile_name(cmd)
+    ok = True
+    if profile:
+        home = os.path.expanduser("~")
+        config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+        app_dir = os.path.join(config, "Claude-" + profile)
+        if app_running(app_dir):
+            say(f"claude-desktop for {app_dir} is running; a later run repairs")
+            return 0
+        ok = merge_launcher_dir(home, profile, a.profile_dir, a.merge)
+        ok = repair_records(home, app_dir, a.profile_dir) and ok
+    if ok:
+        with open(marker, "w") as f:
+            f.write(time.strftime("%Y-%m-%dT%H:%M:%SZ\n", time.gmtime()))
+        os.chmod(marker, 0o644)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
