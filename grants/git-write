@@ -1,0 +1,6 @@
+# Grant git-write: the bound executable, and every process it starts, may
+# change the Git repository of the project (index, objects, refs, config).
+# klod leaves the rules of the group git-read-only out of the executable's
+# child profile. Without --git-read-only the group is empty and the grant
+# changes nothing.
+lifts = git-read-only

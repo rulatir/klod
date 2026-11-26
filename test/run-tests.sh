@@ -353,6 +353,309 @@ prof=$("$KLOD" --print-profile "$D" 2>/dev/null)
   || nope "path characters are escaped, the directory glob is not" "$prof"
 echo
 
+# --run: same profile and setup, the given command in place of the shell.
+echo "[run] klod --run <dir> -- <command>"
+D=$(new_fixture)
+printf '%s\n' '.env' > "$D/.agentsdeny"
+out=$("$KLOD" --run "$D" -- cat .env 2>&1)
+[[ "$out" == *SECRET_ROOT* ]] \
+  && nope "--run: listed .env is blocked" "secret LEAKED: $out" \
+  || ok "--run: listed .env is blocked"
+out=$("$KLOD" --run "$D" -- cat README.md 2>&1)
+[[ "$out" == *PUBLIC_ROOT* ]] \
+  && ok "--run: unlisted file is readable" \
+  || nope "--run: unlisted file is readable" "$out"
+out=$("$KLOD" --run "$D" -- bash -c 'printf "%s|%s" "$KLOD_PROJECT_DIR" "$KLOD_APPARMOR_PROFILE"' 2>/dev/null)
+[[ "$out" == "$(realpath "$D")|klod_"* ]] \
+  && ok "--run: KLOD_PROJECT_DIR and KLOD_APPARMOR_PROFILE are set" \
+  || nope "--run: KLOD_PROJECT_DIR and KLOD_APPARMOR_PROFILE are set" "$out"
+"$KLOD" --run "$D" -- bash -c 'exit 7' >/dev/null 2>&1; st=$?
+(( st == 7 )) && ok "--run: exits with the command's status" \
+  || nope "--run: exits with the command's status" "status $st"
+out=$(cd "$D" && "$KLOD" --run -- pwd 2>/dev/null)
+[[ "$out" == "$(realpath "$D")" ]] && ok "--run: project dir defaults to the current directory" \
+  || nope "--run: project dir defaults to the current directory" "$out"
+"$KLOD" --run "$D" >/dev/null 2>&1; st=$?
+(( st == 2 )) && ok "--run without -- <command> is a usage error" \
+  || nope "--run without -- <command> is a usage error" "status $st"
+echo
+
+# --- denied Unix socket ------------------------------------------------------
+#
+# The case of /run/docker.sock: a socket of another user (root) that this user
+# reaches as a member of the socket's group. The AppArmor profile does not
+# stop a connection to a socket, so klod starts the sandbox without that
+# group. The socket answers each connection with a marker; the marker must
+# not appear inside the sandbox.
+echo "denied Unix socket:"
+SOCK_GROUP=""
+for g in $(id -G); do
+  [[ $g != "$(id -g)" ]] && { SOCK_GROUP=$g; break; }
+done
+if ! command -v socat >/dev/null 2>&1; then
+  nope "denied socket tests can run" "socat is not installed"
+elif [[ -z "$SOCK_GROUP" ]]; then
+  nope "denied socket tests can run" "this user has no supplementary group to give the test socket"
+else
+  D=$(new_fixture)
+  chmod 755 "$D"
+  SOCK="$D/root.sock"
+  sudo socat UNIX-LISTEN:"$SOCK",fork,user=root,group="$SOCK_GROUP",mode=660 SYSTEM:'echo SECRET_SOCK' &
+  SOCK_PID=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -S "$SOCK" ]] && break; sleep 0.2; done
+  printf 'root.sock\n.env\n' > "$D/.agentsdeny"
+
+  out=$(socat -T2 - UNIX-CONNECT:"$SOCK" </dev/null 2>&1)
+  [[ "$out" == *SECRET_SOCK* ]] \
+    && ok "outside the sandbox the socket answers (the test can tell a block from a dead socket)" \
+    || nope "outside the sandbox the socket answers (the test can tell a block from a dead socket)" "$out"
+
+  out=$("$KLOD" --run "$D" -- socat -T2 - UNIX-CONNECT:root.sock </dev/null 2>&1)
+  [[ "$out" == *SECRET_SOCK* ]] \
+    && nope "a listed socket of another user's group cannot be connected to" "connection went through: $out" \
+    || ok "a listed socket of another user's group cannot be connected to"
+
+  # Inside the sandbox every supplementary group has the id of "nobody", so
+  # the test counts the groups: one fewer than this shell has.
+  out=$("$KLOD" --run "$D" -- bash -c 'set -- $(grep "^Groups:" /proc/self/status); echo "groups=$(( $# - 1 ))"' 2>/dev/null)
+  here=$(set -- $(grep "^Groups:" /proc/self/status); echo $(( $# - 1 )))
+  [[ "$out" == "groups=$(( here - 1 ))" ]] \
+    && ok "the sandbox runs without the socket's group and keeps the other groups" \
+    || nope "the sandbox runs without the socket's group and keeps the other groups" "inside: $out, this shell: groups=$here"
+
+  out=$("$KLOD" --run "$D" -- id -u 2>/dev/null)
+  [[ "$out" == "$(id -u)" ]] && ok "the sandbox still runs as this user" \
+    || nope "the sandbox still runs as this user" "uid inside: $out"
+
+  out=$(KLOD_TEST_VAR=kept-$$ "$KLOD" --run "$D" -- bash -c 'printf "%s|%s|%s" "$KLOD_TEST_VAR" "$PATH" "$HOME"' 2>/dev/null)
+  [[ "$out" == "kept-$$|$PATH|$HOME" ]] && ok "environment, PATH and HOME reach the sandbox unchanged" \
+    || nope "environment, PATH and HOME reach the sandbox unchanged" "$out"
+
+  out=$("$KLOD" --run "$D" -- bash -c 'printenv | grep -c "^SUDO_"' 2>/dev/null)
+  [[ "$out" == 0 ]] && ok "no SUDO_ variable reaches the sandbox" \
+    || nope "no SUDO_ variable reaches the sandbox" "count: $out"
+
+  out=$("$KLOD" --run "$D" -- cat .env 2>&1)
+  [[ "$out" == *SECRET_ROOT* ]] \
+    && nope "a listed file stays blocked when a group is dropped" "secret LEAKED: $out" \
+    || ok "a listed file stays blocked when a group is dropped"
+
+  sudo kill "$SOCK_PID" 2>/dev/null
+  sudo pkill -f "UNIX-LISTEN:$SOCK" 2>/dev/null
+  sudo rm -f "$SOCK"
+fi
+
+# --no-docker drops the group docker by name. klod does not look at the
+# socket for this, so the result is the same when the Docker daemon creates
+# the socket after the sandbox started. The fixture's deny list names one
+# file and no socket.
+echo "--no-docker:"
+# Inside the sandbox every supplementary group has the name "nobody", so
+# these tests count the groups (/proc/self/status) and try a connection.
+count_groups='set -- $(grep "^Groups:" /proc/self/status); echo "groups=$(( $# - 1 ))"'
+try_docker='socat -T2 - UNIX-CONNECT:/run/docker.sock </dev/null >/dev/null 2>&1; echo "conn=$?"'
+if [[ " $(id -Gn) " != *" docker "* ]]; then
+  nope "--no-docker tests can run" "this user is not in the group docker"
+elif [[ ! -S /run/docker.sock ]] || ! command -v socat >/dev/null 2>&1; then
+  nope "--no-docker tests can run" "/run/docker.sock is absent or socat is not installed"
+else
+  D=$(new_fixture)
+  printf '.env\n' > "$D/.agentsdeny"
+  with=$("$KLOD" --no-docker --run "$D" -- bash -c "$count_groups" 2>/dev/null)
+  without=$("$KLOD" --run "$D" -- bash -c "$count_groups" 2>/dev/null)
+  [[ "$with" == groups=* && "$without" == groups=* ]] \
+    && (( ${with#groups=} == ${without#groups=} - 1 )) \
+    && ok "--no-docker --run: the sandbox has one group fewer, the other groups stay" \
+    || nope "--no-docker --run: the sandbox has one group fewer, the other groups stay" "with: $with, without: $without"
+
+  out=$("$KLOD" --run "$D" -- bash -c "$try_docker" 2>/dev/null)
+  [[ "$out" == conn=0 ]] \
+    && ok "without --no-docker a connection to /run/docker.sock goes through (the next tests can tell a block)" \
+    || nope "without --no-docker a connection to /run/docker.sock goes through (the next tests can tell a block)" "$out"
+  out=$("$KLOD" --no-docker --run "$D" -- bash -c "$try_docker" 2>/dev/null)
+  [[ "$out" == conn=* && "$out" != conn=0 ]] \
+    && ok "--no-docker --run: a connection to /run/docker.sock fails inside" \
+    || nope "--no-docker --run: a connection to /run/docker.sock fails inside" "$out"
+  out=$(printf '%s\n' "$try_docker" | "$KLOD" --no-docker "$D" 2>/dev/null)
+  [[ "$out" == conn=* && "$out" != conn=0 ]] \
+    && ok "--no-docker: a connection to /run/docker.sock fails in the shell" \
+    || nope "--no-docker: a connection to /run/docker.sock fails in the shell" "$out"
+
+  out=$("$KLOD" --no-docker --run "$D" -- cat .env 2>&1)
+  [[ "$out" == *SECRET_ROOT* ]] \
+    && nope "--no-docker: a listed file stays blocked" "secret LEAKED: $out" \
+    || ok "--no-docker: a listed file stays blocked"
+fi
+echo
+
+# --git-read-only denies writing under the repository's Git directory. The
+# probe runs three commands that read the repository and ten that change it,
+# and prints each exit status.
+echo "--git-read-only:"
+git_probe='r() { "$@" >/dev/null 2>&1; printf "%s " $?; }
+printf "read: "; r git status --short; r git diff --stat; r git log --oneline -1
+printf "| write: "; r git add new; r git reset --soft HEAD; r git commit -qam two
+r git checkout -- f; r git stash; r git branch x; r git tag y; r git config a.b c
+r touch .git/x; r mv .git .git2; echo'
+# git_fixture: a fixture with a repository of one commit, one changed file
+# (f) and one new file (new).
+git_fixture() {
+  local d; d=$(new_fixture)
+  printf '.env\n' > "$d/.agentsdeny"
+  git -C "$d" init -q
+  git -C "$d" config user.email klod-test@example.invalid
+  git -C "$d" config user.name klod-test
+  printf 'a\n' > "$d/f"
+  git -C "$d" add f && git -C "$d" commit -qm one
+  printf 'b\n' >> "$d/f"; printf 'n\n' > "$d/new"
+  printf '%s\n' "$d"
+}
+D=$(git_fixture)
+out=$("$KLOD" --run "$D" -- bash -c "$git_probe" 2>/dev/null)
+[[ "$out" == "read: 0 0 0 | write: 0 "* ]] \
+  && ok "without --git-read-only git add works (the next tests can tell a block)" \
+  || nope "without --git-read-only git add works (the next tests can tell a block)" "$out"
+
+D=$(git_fixture)
+out=$("$KLOD" --git-read-only --run "$D" -- bash -c "$git_probe" 2>/dev/null)
+[[ "$out" == "read: 0 0 0 | write: "* ]] \
+  && ok "--git-read-only --run: git status, diff and log work" \
+  || nope "--git-read-only --run: git status, diff and log work" "$out"
+w=" ${out#*write: }"
+[[ "$out" == *"| write: "* && "$w" != *" 0 "* ]] \
+  && ok "--git-read-only --run: ten commands that change the repository fail" \
+  || nope "--git-read-only --run: ten commands that change the repository fail" "$out"
+state="$(git -C "$D" status --short -- f new | tr '\n' ';')|$(git -C "$D" tag; git -C "$D" branch --format='%(refname:short)' | grep -c .)|$(tr '\n' ' ' < "$D/f")"
+[[ "$state" == " M f;?? new;|1|a b " ]] \
+  && ok "--git-read-only --run: the repository and the file f are unchanged afterwards" \
+  || nope "--git-read-only --run: the repository and the file f are unchanged afterwards" "$state"
+
+out=$(printf '%s\n' "$git_probe" | "$KLOD" --git-read-only "$D" 2>/dev/null)
+w=" ${out#*write: }"
+[[ "$out" == "read: 0 0 0 | write: "* && "$w" != *" 0 "* ]] \
+  && ok "--git-read-only: the same holds in the shell" \
+  || nope "--git-read-only: the same holds in the shell" "$out"
+
+out=$("$KLOD" --no-docker --git-read-only --run "$D" -- bash -c 'git config a.b c >/dev/null 2>&1; echo "config=$?"' 2>/dev/null)
+[[ "$out" == config=* && "$out" != config=0 ]] \
+  && ok "--no-docker --git-read-only: both options together" \
+  || nope "--no-docker --git-read-only: both options together" "$out"
+
+out=$("$KLOD" --git-read-only --run "$D" -- cat .env 2>&1)
+[[ "$out" == *SECRET_ROOT* ]] \
+  && nope "--git-read-only: a listed file stays blocked" "secret LEAKED: $out" \
+  || ok "--git-read-only: a listed file stays blocked"
+
+D=$(new_fixture)
+out=$("$KLOD" --git-read-only --run "$D" -- true 2>&1); rc=$?
+[[ $rc == 1 && "$out" == *"is not in a Git repository"* ]] \
+  && ok "--git-read-only stops when the project is not in a Git repository" \
+  || nope "--git-read-only stops when the project is not in a Git repository" "exit $rc: $out"
+echo
+
+# --exec-grant gives one executable inside klod's directory the rights named
+# in grants/. test/grant-probe runs git add on the new file and reads .env.
+echo "--exec-grant:"
+PROBE_GRANT=(--exec-grant test/grant-probe=git-write)
+D=$(git_fixture)
+out=$("$KLOD" --git-read-only "${PROBE_GRANT[@]}" --run "$D" -- "${KLOD%/*}/test/grant-probe" new 2>/dev/null)
+[[ "$out" == "add=0 "* && "$(git -C "$D" status --short -- new)" == "A  new" ]] \
+  && ok "--git-read-only --exec-grant <exe>=git-write: the executable adds a file" \
+  || nope "--git-read-only --exec-grant <exe>=git-write: the executable adds a file" "$out"
+[[ "$out" == *" env=0" ]] \
+  && nope "--exec-grant git-write: a listed file stays blocked for the executable" "$out" \
+  || ok "--exec-grant git-write: a listed file stays blocked for the executable"
+
+D=$(git_fixture)
+out=$("$KLOD" --git-read-only "${PROBE_GRANT[@]}" --run "$D" -- bash -c 'git add new >/dev/null 2>&1; echo "add=$?"' 2>/dev/null)
+[[ "$out" == add=* && "$out" != add=0 ]] \
+  && ok "--exec-grant: the rest of the sandbox still cannot change the repository" \
+  || nope "--exec-grant: the rest of the sandbox still cannot change the repository" "$out"
+
+out=$("$KLOD" --git-read-only --run "$D" -- "${KLOD%/*}/test/grant-probe" new 2>/dev/null)
+[[ "$out" == add=* && "$out" != add=0* ]] \
+  && ok "without --exec-grant the same executable cannot change the repository" \
+  || nope "without --exec-grant the same executable cannot change the repository" "$out"
+
+if out=$("$KLOD" --git-read-only "${PROBE_GRANT[@]}" --print-profile "$D" 2>&1 | apparmor_parser -Q -K -T --features-file /etc/apparmor.d/abi/4.0 -S 2>&1 >/dev/null); then
+  ok "profile with a child profile compiles"
+else
+  nope "profile with a child profile compiles" "$out"
+fi
+
+for bad in "/bin/true=git-write|must be a path relative" \
+           "test/grant-probe=no-such-right|no right no-such-right" \
+           "../klod-outside=git-write|does not exist" \
+           "README.md=git-write|not an executable regular file"; do
+  arg="${bad%%|*}"; want="${bad#*|}"
+  out=$("$KLOD" --exec-grant "$arg" --print-profile "$D" 2>&1); rc=$?
+  [[ $rc == 1 && "$out" == *"$want"* ]] \
+    && ok "--exec-grant $arg stops" \
+    || nope "--exec-grant $arg stops" "exit $rc: $out"
+done
+out=$("$KLOD" "${PROBE_GRANT[@]}" --exec-grant ./test/grant-probe=git-write --print-profile "$D" 2>&1); rc=$?
+[[ $rc == 1 && "$out" == *"bound twice"* ]] \
+  && ok "--exec-grant: an executable bound twice stops" \
+  || nope "--exec-grant: an executable bound twice stops" "exit $rc: $out"
+echo
+
+# --deny <path> denies a path that .agentsdeny does not list.
+echo "--deny:"
+D=$(new_fixture)
+X=$(mktemp -d "${TMPDIR:-/tmp}/klod-deny.XXXXXX"); FIXTURES+=("$X")
+mkdir "$X/secrets"
+printf 'DENY_OPTION_MARKER_4471\n' > "$X/secrets/token"
+out=$("$KLOD" --run "$D" -- cat "$X/secrets/token" 2>&1)
+[[ "$out" == *DENY_OPTION_MARKER_4471* ]] \
+  && ok "control: without --deny the file is readable inside" \
+  || nope "control: without --deny the file is readable inside" "$out"
+out=$("$KLOD" --deny "$X/secrets" --run "$D" -- bash -c "cat '$X/secrets/token'; ls '$X/secrets'" 2>&1)
+[[ "$out" == *DENY_OPTION_MARKER_4471* || "$out" == *token$'\n'* ]] \
+  && nope "--deny: the directory's file is unreadable and unlisted inside" "LEAKED: $out" \
+  || ok "--deny: the directory's file is unreadable and unlisted inside"
+out=$("$KLOD" --deny 2>&1); rc=$?
+[[ $rc == 2 && "$out" == *"--deny needs a path"* ]] \
+  && ok "--deny without a path stops" || nope "--deny without a path stops" "exit $rc: $out"
+echo
+
+# ptrace: a process inside has ptrace access only to processes of the same
+# sandbox, so it cannot read the environment of a process outside.
+echo "ptrace:"
+D=$(new_fixture)
+KLOD_TEST_ENV=OUTSIDE_ENV_MARKER_7391 sleep 120 &
+outside=$!
+out=$(tr '\0' '\n' < "/proc/$outside/environ" 2>&1)
+[[ "$out" == *OUTSIDE_ENV_MARKER_7391* ]] \
+  && ok "control: outside the sandbox the environment of the process is readable" \
+  || nope "control: outside the sandbox the environment of the process is readable" "$out"
+out=$("$KLOD" --run "$D" -- bash -c "tr '\\0' '\\n' < /proc/$outside/environ; cat /proc/$outside/environ | tr '\\0' '\\n'; echo done" 2>&1)
+[[ "$out" == *done* && "$out" != *OUTSIDE_ENV_MARKER_7391* ]] \
+  && ok "inside, the environment of a process outside is unreadable" \
+  || nope "inside, the environment of a process outside is unreadable" "LEAKED or did not run: $out"
+out=$("$KLOD" --run "$D" -- bash -c "head -c 64 /proc/$outside/mem >/dev/null 2>&1; echo mem=\$?" 2>/dev/null)
+[[ "$out" == mem=* && "$out" != "mem=0" ]] \
+  && ok "inside, the memory of a process outside is unreadable" \
+  || nope "inside, the memory of a process outside is unreadable" "$out"
+out=$("$KLOD" --run "$D" -- bash -c "tr '\\0' ' ' < /proc/$outside/cmdline" 2>/dev/null)
+[[ "$out" == *"sleep 120"* ]] \
+  && ok "inside, the argument list of a process outside is readable (documented)" \
+  || nope "inside, the argument list of a process outside is readable (documented)" "$out"
+kill "$outside" 2>/dev/null
+out=$("$KLOD" --run "$D" -- bash -c 'KLOD_TEST_ENV=INSIDE_ENV_MARKER_5512 sleep 20 & tr "\0" "\n" < /proc/$!/environ; kill $!' 2>&1)
+[[ "$out" == *INSIDE_ENV_MARKER_5512* ]] \
+  && ok "inside, the environment of another process of the same sandbox is readable" \
+  || nope "inside, the environment of another process of the same sandbox is readable" "$out"
+rm -f "$D/inside.pid"
+"$KLOD" --run "$D" -- bash -c 'echo $$ > inside.pid; KLOD_TEST_ENV=INSIDE_OUT_MARKER_9034 exec sleep 15' >/dev/null 2>&1 &
+for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -s "$D/inside.pid" ]] && break; sleep 0.5; done
+out=$(tr '\0' '\n' < "/proc/$(cat "$D/inside.pid" 2>/dev/null)/environ" 2>&1)
+[[ "$out" == *INSIDE_OUT_MARKER_9034* ]] \
+  && ok "outside, the environment of a process inside is readable" \
+  || nope "outside, the environment of a process inside is readable" "$out"
+kill "$(cat "$D/inside.pid" 2>/dev/null)" 2>/dev/null
+wait 2>/dev/null
+echo
+
 # --- summary ---------------------------------------------------------------
 
 echo "============================================"

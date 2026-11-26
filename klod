@@ -1,5 +1,6 @@
 #!/bin/bash
-# klod [project-dir]
+# klod [--no-docker] [--git-read-only] [--deny <path>]... [--exec-grant <exe>=<right>[,<right>]...]... [project-dir]
+# klod [same options] --run [project-dir] -- <command> [args...]
 # klod --init
 #
 # Starts a bash shell in which every path listed in <project-dir>/.agentsdeny
@@ -8,6 +9,49 @@
 # entries that do not exist yet and files replaced from outside while the
 # sandbox runs. bwrap runs under that profile and adds the per-sandbox Claude
 # Code daemon directory and the KLOD_PROJECT_DIR marker.
+#
+# The profile does not stop a connection to a Unix socket.
+#
+# --no-docker, --git-read-only, --deny and --exec-grant come before every
+# other argument, in any order.
+#
+# klod --deny <path> ... denies <path> like an entry of .agentsdeny. agent
+# uses it for the directory that holds a project's tokens.
+#
+# A process inside the sandbox has ptrace access only to processes of the
+# same sandbox. It cannot read the environment or the memory of a process
+# outside (/proc/<pid>/environ, /proc/<pid>/mem). The argument list of every
+# process stays readable (/proc/<pid>/cmdline): the kernel asks for no ptrace
+# access there.
+#
+# klod --no-docker ... starts the sandbox without the group docker, with a
+# second sudo command, so no process inside reaches the Docker daemon through
+# /run/docker.sock. The socket need not exist when klod starts.
+#
+# klod --git-read-only ... adds a rule that denies writing under the Git
+# directory of <project-dir>'s repository. Inside the sandbox, commands that
+# read the repository work (git status, diff, log, show) and commands that
+# change it fail (git add, reset, commit, checkout, stash, branch, config).
+# klod stops when <project-dir> is not in a Git repository.
+#
+# The profile's deny rules come in named groups: deny-list (the entries of
+# .agentsdeny and --deny) and git-read-only (--git-read-only).
+#
+# klod --exec-grant <exe>=<right>[,<right>]... gives one executable rights
+# that the rest of the sandbox does not have. <exe> is a path relative to
+# klod's own directory; klod stops when it is absolute or does not resolve to
+# an executable regular file inside that directory. Each <right> is a file
+# grants/<right> in klod's directory; its lines "lifts = <group>..." name
+# the rule groups that the right removes. klod adds a child profile for the
+# executable, which is the sandbox profile without the lifted groups, and a
+# rule that runs the executable under it. Every process that the executable
+# starts stays under the child profile. klod stops on an unknown right, an
+# unknown group, or an executable bound twice. A right can lift only deny
+# rules: --no-docker removes a group from the sandbox's processes, and no
+# profile gives it back.
+#
+# A listed socket that exists when klod starts, and that the user reaches
+# through a group, is put out of reach the same way.
 #
 # Needs AppArmor active in the kernel. Loading the profile runs one sudo
 # command, which asks for the password; the same command unloads the
@@ -18,11 +62,48 @@ set -e
 #
 # klod --print-profile [project-dir] prints the profile it would load, and
 # exits without sudo and without AppArmor being active.
+#
+# klod --run starts <command> in place of the shell, with the same profile
+# and bwrap setup. [project-dir] defaults to the current directory.
+
+NO_DOCKER=no
+GIT_READ_ONLY=no
+EXTRA_DENY=()
+EXEC_GRANTS=()
+while :; do
+  case "$1" in
+    --no-docker) NO_DOCKER=yes; shift ;;
+    --git-read-only) GIT_READ_ONLY=yes; shift ;;
+    --deny)
+      [[ -n "${2:-}" ]] || { echo "klod: --deny needs a path" >&2; exit 2; }
+      EXTRA_DENY+=("$2"); shift 2 ;;
+    --exec-grant)
+      [[ "${2:-}" == ?*=?* ]] || { echo "klod: --exec-grant needs <exe>=<right>[,<right>]..." >&2; exit 2; }
+      EXEC_GRANTS+=("$2"); shift 2 ;;
+    *) break ;;
+  esac
+done
 
 MODE=shell
+RUN_CMD=(bash)
 if [[ "$1" == "--print-profile" ]]; then
   MODE=print
   shift
+elif [[ "$1" == "--run" ]]; then
+  MODE=run
+  shift
+  RUN_DIR="$PWD"
+  if [[ $# -gt 0 && "$1" != "--" ]]; then
+    RUN_DIR="$1"
+    shift
+  fi
+  if [[ "$1" != "--" || $# -lt 2 ]]; then
+    echo "klod: usage: klod --run [project-dir] -- <command> [args...]" >&2
+    exit 2
+  fi
+  shift
+  RUN_CMD=("$@")
+  set -- "$RUN_DIR"
 fi
 
 PROJECT_DIR=$(realpath "${1:-$PWD}")
@@ -36,7 +117,7 @@ fi
 
 die() { echo "klod: $*" >&2; exit 1; }
 
-if [[ $MODE == shell && "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" != Y ]]; then
+if [[ $MODE != print && "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" != Y ]]; then
   die "AppArmor is not active in the kernel (/sys/module/apparmor/parameters/enabled is not Y); no shell started"
 fi
 
@@ -101,6 +182,63 @@ if [[ -f "$SECRETS_FILES" ]]; then
   done < "$SECRETS_FILES"
 fi
 
+# --deny <path>: denied like an entry of .agentsdeny.
+for p in "${EXTRA_DENY[@]}"; do
+  resolved="$(realpath -m -- "$p")"
+  [[ " ${DENY_PATHS[*]} " == *" $resolved "* ]] || DENY_PATHS+=("$resolved")
+done
+
+# --git-read-only: the paths that hold the repository's state. The common
+# directory has the objects, refs, index and config; in a linked worktree
+# <project-dir>/.git is a file that names the worktree's own directory
+# inside the common directory.
+GIT_RO_PATHS=()
+if [[ $GIT_READ_ONLY == yes ]]; then
+  git_common=$(git -C "$PROJECT_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) \
+    || die "--git-read-only: $PROJECT_DIR is not in a Git repository; no shell started"
+  git_top=$(git -C "$PROJECT_DIR" rev-parse --show-toplevel 2>/dev/null) || git_top=""
+  for p in "$git_common" ${git_top:+"$git_top/.git"}; do
+    resolved="$(realpath -m -- "$p")"
+    [[ " ${GIT_RO_PATHS[*]} " == *" $resolved "* ]] || GIT_RO_PATHS+=("$resolved")
+  done
+fi
+
+# --exec-grant: GRANT_EXES[i] is the resolved executable of binding i and
+# GRANT_LIFTS[i] the space-separated rule groups that its rights lift.
+KLOD_HOME=$(dirname "$(realpath -e -- "${BASH_SOURCE[0]}")")
+GRANTS_DIR="$KLOD_HOME/grants"
+RULE_GROUPS=(deny-list git-read-only)
+GRANT_EXES=()
+GRANT_LIFTS=()
+for binding in "${EXEC_GRANTS[@]}"; do
+  rel="${binding%%=*}"
+  rights="${binding#*=}"
+  [[ "$rel" != /* ]] \
+    || die "--exec-grant $binding: the executable must be a path relative to $KLOD_HOME; no shell started"
+  exe=$(realpath -e -- "$KLOD_HOME/$rel" 2>/dev/null) \
+    || die "--exec-grant $binding: $KLOD_HOME/$rel does not exist; no shell started"
+  [[ "$exe" == "$KLOD_HOME"/* && -f "$exe" && -x "$exe" ]] \
+    || die "--exec-grant $binding: $exe is not an executable regular file inside $KLOD_HOME; no shell started"
+  [[ " ${GRANT_EXES[*]} " != *" $exe "* ]] \
+    || die "--exec-grant $binding: $exe is bound twice; no shell started"
+  lifts=()
+  IFS=, read -ra right_names <<< "$rights"
+  for right in "${right_names[@]}"; do
+    [[ "$right" =~ ^[A-Za-z0-9_-]+$ && -f "$GRANTS_DIR/$right" ]] \
+      || die "--exec-grant $binding: no right $right in $GRANTS_DIR; no shell started"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ "$line" =~ ^[[:space:]]*lifts[[:space:]]*=(.*)$ ]] || continue
+      for group in ${BASH_REMATCH[1]}; do
+        [[ " ${RULE_GROUPS[*]} " == *" $group "* ]] \
+          || die "$GRANTS_DIR/$right: unknown rule group $group; no shell started"
+        [[ " ${lifts[*]} " == *" $group "* ]] || lifts+=("$group")
+      done
+    done < "$GRANTS_DIR/$right"
+  done
+  GRANT_EXES+=("$exe")
+  GRANT_LIFTS+=("${lifts[*]}")
+done
+
 # aa_quote <path> [glob suffix]: <path> as a quoted AppArmor path, with the
 # characters that AppArmor reads as glob or variable syntax escaped, so the
 # rule matches that path and nothing else; the suffix (such as "/**") is
@@ -123,17 +261,52 @@ aa_quote() {
 PROJECT_NAME="${PROJECT_DIR##*/}"
 PROFILE_NAME="klod_${PROJECT_NAME//[^A-Za-z0-9_-]/_}_$$"
 
+# write_rules <indent> <lifted groups>: the rules of the sandbox profile,
+# without the rule groups named in <lifted groups> (space-separated).
+write_rules() {
+  local in="$1" lifted=" $2 " rule p
+  for rule in file capability network mount remount umount pivot_root signal \
+              dbus unix userns change_profile mqueue io_uring; do
+    echo "$in$rule,"
+  done
+  # ptrace access (reading /proc/<pid>/environ and /proc/<pid>/mem, tracing)
+  # from a process of this sandbox reaches only processes of this sandbox,
+  # the child profiles of --exec-grant included. A process outside that
+  # runs without a profile may read and trace the processes inside, as
+  # before.
+  echo "${in}ptrace peer=$PROFILE_NAME,"
+  echo "${in}ptrace peer=$PROFILE_NAME//*,"
+  echo "${in}ptrace (readby, tracedby) peer=unconfined,"
+  echo
+  if [[ "$lifted" != *" deny-list "* ]]; then
+    for p in "${DENY_PATHS[@]}"; do
+      echo "${in}deny $(aa_quote "${p%/}" '{,/,/**}') rwlkmx,"
+    done
+  fi
+  # w covers creating, deleting, renaming and changing a file; l is a hard
+  # link. Reading stays allowed.
+  if [[ "$lifted" != *" git-read-only "* ]]; then
+    for p in "${GIT_RO_PATHS[@]}"; do
+      echo "${in}deny $(aa_quote "${p%/}" '{,/,/**}') wl,"
+    done
+  fi
+}
+
 write_profile() {
+  local i
   echo 'abi <abi/4.0>,'
   echo
   echo "profile $PROFILE_NAME flags=(attach_disconnected,mediate_deleted) {"
-  for rule in file capability network mount remount umount pivot_root signal \
-              ptrace dbus unix userns change_profile mqueue io_uring; do
-    echo "  $rule,"
-  done
-  echo
-  for p in "${DENY_PATHS[@]}"; do
-    echo "  deny $(aa_quote "${p%/}" '{,/,/**}') rwlkmx,"
+  write_rules "  " ""
+  # --exec-grant: binding i runs under the child profile grant_<i>. The exact
+  # path of the exec rule takes precedence over the exec permission that the
+  # rule "file," gives every other path.
+  for i in "${!GRANT_EXES[@]}"; do
+    echo
+    echo "  $(aa_quote "${GRANT_EXES[$i]}") cx -> grant_$i,"
+    echo "  profile grant_$i flags=(attach_disconnected,mediate_deleted) {"
+    write_rules "    " "${GRANT_LIFTS[$i]}"
+    echo "  }"
   done
   echo "}"
 }
@@ -175,5 +348,82 @@ BWRAP_ARGS+=(--perms 0700 --tmpfs "$DAEMON_DIR")
 BWRAP_ARGS+=(--setenv KLOD_PROJECT_DIR "$PROJECT_DIR")
 BWRAP_ARGS+=(--setenv KLOD_APPARMOR_PROFILE "$PROFILE_NAME")
 
+# A file rule does not stop a connection to a Unix socket: with AppArmor 4.1.8
+# on kernel 7.3 the sandbox connected to a denied socket under every feature
+# ABI (notes/docker-socket-defect.md). A denied socket is therefore put out
+# of reach by file permissions: when the user reaches it only as a member of
+# the socket's group (/run/docker.sock is root:docker, mode 660), the sandbox
+# starts without that group. klod warns about a denied socket that it cannot
+# put out of reach this way.
+DROP_GIDS=()
+MY_UID=$(id -u)
+MY_GID=$(id -g)
+for p in "${DENY_PATHS[@]}"; do
+  [[ -S "$p" ]] || continue
+  read -r s_uid s_gid s_mode < <(stat -c '%u %g %a' -- "$p")
+  if (( s_uid == MY_UID )); then
+    echo "klod: warning: denied socket $p belongs to this user; the sandbox can connect to it" >&2
+  elif (( 8#$s_mode & 6 )); then
+    echo "klod: warning: denied socket $p is open to every user (mode $s_mode); the sandbox can connect to it" >&2
+  elif (( (8#$s_mode >> 3) & 6 )); then
+    if (( s_gid == MY_GID )); then
+      echo "klod: warning: denied socket $p belongs to this user's primary group; the sandbox can connect to it" >&2
+    elif [[ " $(id -G) " == *" $s_gid "* && " ${DROP_GIDS[*]} " != *" $s_gid "* ]]; then
+      DROP_GIDS+=("$s_gid")
+    fi
+  fi
+done
+
+# --no-docker: the sandbox starts without the group docker, taken by name.
+# klod does not look at the socket for this, so a socket that the Docker
+# daemon creates after the sandbox started is out of reach too. klod stops
+# when dropping the group cannot keep the sandbox from the daemon.
+if [[ $NO_DOCKER == yes ]]; then
+  docker_gid=$(getent group docker | cut -d: -f3)
+  if [[ -n $docker_gid ]]; then
+    [[ $docker_gid != "$MY_GID" ]] \
+      || die "--no-docker: docker is this user's primary group, which the sandbox keeps; no shell started"
+    if [[ " $(id -G) " == *" $docker_gid "* && " ${DROP_GIDS[*]} " != *" $docker_gid "* ]]; then
+      DROP_GIDS+=("$docker_gid")
+    fi
+  fi
+  if [[ -S /run/docker.sock ]]; then
+    read -r s_uid s_gid s_mode < <(stat -c '%u %g %a' /run/docker.sock)
+    (( s_uid != MY_UID )) \
+      || die "--no-docker: /run/docker.sock belongs to this user; no shell started"
+    (( (8#$s_mode & 6) == 0 )) \
+      || die "--no-docker: /run/docker.sock is open to every user (mode $s_mode); no shell started"
+    if (( (8#$s_mode >> 3) & 6 )) && [[ " ${DROP_GIDS[*]} " != *" $s_gid "* ]]; then
+      (( s_gid != MY_GID )) \
+        || die "--no-docker: /run/docker.sock belongs to this user's primary group; no shell started"
+      [[ " $(id -G) " != *" $s_gid "* ]] || DROP_GIDS+=("$s_gid")
+    fi
+  fi
+fi
+
 cd "$PROJECT_DIR"
-exec aa-exec -p "$PROFILE_NAME" -- bwrap "${BWRAP_ARGS[@]}" -- bash
+if (( ${#DROP_GIDS[@]} )); then
+  KEEP_GIDS=()
+  for g in $(id -G); do
+    [[ " ${DROP_GIDS[*]} " == *" $g "* ]] || KEEP_GIDS+=("$g")
+  done
+  if (( ${#KEEP_GIDS[@]} )); then
+    GROUP_ARGS=(--groups "$(IFS=,; echo "${KEEP_GIDS[*]}")")
+  else
+    GROUP_ARGS=(--clear-groups)
+  fi
+  echo "klod: starting the sandbox without the group(s) of denied sockets: $(for g in "${DROP_GIDS[@]}"; do getent group "$g" | cut -d: -f1; done | paste -sd' ') (sudo)" >&2
+  # Only root can change a process's supplementary groups. sudo starts
+  # setpriv, which sets the user, the primary group and the remaining groups
+  # and then runs the sandbox as that user. -E keeps the environment; PATH
+  # and HOME are passed by name because sudo may replace them. sudo adds
+  # SUDO_ variables (SUDO_USER, SUDO_UID, ...); the inner bash removes every
+  # SUDO_ variable that was not set before sudo ran.
+  exec sudo -E env "PATH=$PATH" "HOME=$HOME" \
+    setpriv --reuid "$MY_UID" --regid "$MY_GID" "${GROUP_ARGS[@]}" -- \
+    bash -c 'keep=" $1 "; shift
+             for v in "${!SUDO_@}"; do [[ $keep == *" $v "* ]] || unset "$v"; done
+             exec "$@"' klod-start "${!SUDO_*}" \
+    aa-exec -p "$PROFILE_NAME" -- bwrap "${BWRAP_ARGS[@]}" -- "${RUN_CMD[@]}"
+fi
+exec aa-exec -p "$PROFILE_NAME" -- bwrap "${BWRAP_ARGS[@]}" -- "${RUN_CMD[@]}"
