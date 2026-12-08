@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# artifact-reader -- <command> [args...]
+#
+# agent provisioner. Lets the AI agent read claude.ai artifacts that other
+# accounts share with the user, as the user sees them in claude-desktop's
+# browser pane. The artifact's text is drawn in a frame from another origin,
+# which the pane's tools do not reach; claude-desktop's accessibility tree on
+# the AT-SPI bus holds it, and lib/atspi-text prints it. The provisioner adds
+# an item to agent's startup prompt that tells the agent how
+# ($AGENT_STARTUP_PROMPT_DIR/artifact-reader.md). <command> must be
+# claude-desktop. Design: notes/artifact-access.md.
+#
+# Runs <command> [args...] --force-renderer-accessibility with desktop
+# accessibility switched on. The claude-desktop launcher passes arguments it
+# does not handle on to Electron; Chromium documents the switch as the way to
+# turn on its accessibility support. Switching on sets the IsEnabled property
+# of org.a11y.Status (object /org/a11y/bus of org.a11y.Bus on the session
+# bus) to true, which is how an assistive tool announces itself on the Linux
+# desktop. IsEnabled changes no visual setting; ScreenReaderEnabled is left as
+# it is.
+#
+# Overlapping agent runs share one property. Each run registers a file named
+# by its PID in $XDG_RUNTIME_DIR/klod-a11y; all changes happen under the lock
+# file there. The first run records the value it found in the file prior;
+# when the last live run exits, the recorded value is set back and prior is
+# deleted. A run whose process no longer exists does not count. It has no
+# settings and exits with the command's status.
+
+set -euo pipefail
+
+say() { printf '[%s] artifact-reader provisioner: %s\n' "$(date +%T)" "$*" >&2; }
+die() { say "ERROR: $*"; exit 1; }
+
+while [[ $# -gt 0 && "$1" != "--" ]]; do
+    die "unknown setting $1"
+done
+[[ $# -ge 2 && "$1" == "--" ]] || die "usage: artifact-reader -- <command> [args...]"
+shift
+
+[[ -n "${XDG_RUNTIME_DIR:-}" ]] || die "XDG_RUNTIME_DIR is unset"
+LIB=${AGENT_LIB_DIR:-$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../lib}
+STATE="$XDG_RUNTIME_DIR/klod-a11y"
+mkdir -p -m 700 "$STATE"
+BUS=(org.a11y.Bus /org/a11y/bus org.a11y.Status)
+
+get_enabled() { busctl --user get-property "${BUS[@]}" IsEnabled | awk '{print $2}'; }
+set_enabled() { busctl --user set-property "${BUS[@]}" IsEnabled b "$1"; }
+
+# Deletes the run files of processes that no longer exist.
+prune() {
+    local f
+    for f in "$STATE"/run.*; do
+        [[ -e "$f" ]] || continue
+        kill -0 "${f##*.}" 2>/dev/null || rm -f "$f"
+    done
+}
+
+exec 9> "$STATE/lock"
+flock 9
+prune
+if [[ ! -e "$STATE/prior" ]]; then
+    get_enabled > "$STATE/prior" || die "cannot read IsEnabled on the session bus"
+fi
+: > "$STATE/run.$$"
+set_enabled true || die "cannot set IsEnabled on the session bus"
+say "IsEnabled = $(get_enabled) (set back to $(cat "$STATE/prior") after the last run)"
+flock -u 9
+
+release() {
+    flock 9
+    rm -f "$STATE/run.$$"
+    prune
+    if ! compgen -G "$STATE/run.*" > /dev/null && [[ -e "$STATE/prior" ]]; then
+        local prior
+        prior=$(cat "$STATE/prior")
+        set_enabled "${prior:-false}" && rm -f "$STATE/prior"
+        say "IsEnabled set back to $(get_enabled)"
+    fi
+    flock -u 9
+}
+
+if [[ -n "${AGENT_STARTUP_PROMPT_DIR:-}" && -d "$AGENT_STARTUP_PROMPT_DIR" ]]; then
+    cat > "$AGENT_STARTUP_PROMPT_DIR/artifact-reader.md" <<EOF
+To read a claude.ai artifact that another account shared with the user, keep
+the browser pane closed except for the moments listed here; the user does not
+give up screen space for it.
+1. Open the link with the browser pane's navigate tool. The page loads with
+   the pane closed.
+2. Check the page with get_page_text (works with the pane closed). When it
+   says "Sign in to view this page", show the pane (show_pane "preview"), ask
+   the user to log in there, and hide the side panel (close_pane "all") once
+   they say they have.
+3. Show the pane, run \`$LIB/atspi-text --title '<words of the document's
+   name>'\` in the same message, and hide the side panel (close_pane "all")
+   in the same message again. close_pane "preview" removes only the browser
+   tab and leaves the empty side panel on screen; "all" hides the panel and
+   keeps the tab for the next show_pane. The page's text is in the
+   accessibility tree only while the pane is shown. Claude Docs artifacts appear as documents named "Tab 1";
+   \`$LIB/atspi-text --list\` prints the names it sees.
+Do not take screenshots of artifacts to read them.
+EOF
+    chmod 644 "$AGENT_STARTUP_PROMPT_DIR/artifact-reader.md"
+fi
+
+child=
+forward() { [[ -n "$child" ]] && kill -TERM "$child" 2>/dev/null || true; }
+trap forward INT TERM
+
+status=0
+"$@" --force-renderer-accessibility &
+child=$!
+while :; do
+    wait "$child" && status=0 || status=$?
+    kill -0 "$child" 2>/dev/null || break
+done
+release
+exit "$status"

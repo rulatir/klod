@@ -994,6 +994,59 @@ expect "exec-grant with an absolute path stops" 1 "must be a path relative" \
   "$D" $'command = true\nklod = no\nexec-grant = /bin/true git-write'
 echo
 
+echo "[artifact-reader]"
+# A stand-in busctl on PATH keeps IsEnabled in a file, so the tests never
+# change the real session bus.
+AR="$ROOT/provisioners/artifact-reader"
+AD=$(new_fixture)
+mkdir -p "$AD/bin" "$AD/run" "$AD/prompt"
+cat > "$AD/bin/busctl" <<'EOF'
+#!/bin/bash
+case "$2" in
+  get-property) echo "b $(cat "$FAKE_A11Y")" ;;
+  set-property) echo "$8" > "$FAKE_A11Y" ;;
+esac
+EOF
+chmod 755 "$AD/bin/busctl"
+echo false > "$AD/a11y"
+ar() { PATH="$AD/bin:$PATH" FAKE_A11Y="$AD/a11y" XDG_RUNTIME_DIR="$AD/run" \
+  AGENT_STARTUP_PROMPT_DIR="$AD/prompt" "$AR" "$@"; }
+
+out=$(ar --x=1 -- true 2>&1); st=$?
+[[ $st -ne 0 && "$out" == *"unknown setting --x=1"* ]] && ok "artifact-reader: unknown setting stops" \
+  || nope "artifact-reader: unknown setting stops" "status $st, output: $out"
+
+out=$(ar -- bash -c 'echo "$1|$(cat "$FAKE_A11Y")"; exit 3' _ 2>/dev/null); st=$?
+[[ "$out" == "--force-renderer-accessibility|true" ]] \
+  && ok "artifact-reader: runs the command with the switch appended and IsEnabled true" \
+  || nope "artifact-reader: runs the command with the switch appended and IsEnabled true" "$out"
+(( st == 3 )) && ok "artifact-reader: exits with the command's status" \
+  || nope "artifact-reader: exits with the command's status" "status $st"
+[[ "$(cat "$AD/a11y")" == false && ! -e "$AD/run/klod-a11y/prior" ]] \
+  && ok "artifact-reader: sets IsEnabled back after the run" \
+  || nope "artifact-reader: sets IsEnabled back after the run" "IsEnabled $(cat "$AD/a11y"); $(ls "$AD/run/klod-a11y")"
+[[ -f "$AD/prompt/artifact-reader.md" && "$(stat -c %a "$AD/prompt/artifact-reader.md")" == 644 ]] \
+  && grep -q 'atspi-text --title' "$AD/prompt/artifact-reader.md" \
+  && ok "artifact-reader: adds the startup prompt item" \
+  || nope "artifact-reader: adds the startup prompt item" "$(ls -l "$AD/prompt")"
+
+# Overlapping runs: the first one keeps running until the file go exists.
+ar -- bash -c 'while [[ ! -e "$0" ]]; do sleep 0.1; done' "$AD/go" 2>/dev/null &
+first=$!
+for _ in $(seq 50); do [[ "$(cat "$AD/a11y")" == true ]] && break; sleep 0.1; done
+ar -- true 2>/dev/null
+mid=$(cat "$AD/a11y")
+touch "$AD/go"; wait "$first"
+[[ "$mid" == true && "$(cat "$AD/a11y")" == false ]] \
+  && ok "artifact-reader: overlapping runs set IsEnabled back only after the last one" \
+  || nope "artifact-reader: overlapping runs set IsEnabled back only after the last one" "after the second run: $mid; at the end: $(cat "$AD/a11y")"
+
+echo true > "$AD/a11y"
+ar -- true 2>/dev/null
+[[ "$(cat "$AD/a11y")" == true ]] && ok "artifact-reader: keeps a value of true found before the run" \
+  || nope "artifact-reader: keeps a value of true found before the run" "$(cat "$AD/a11y")"
+echo
+
 echo "============================================"
 echo "PASS: $PASS   FAIL: $FAIL   SKIP: $SKIP"
 if (( FAIL > 0 )); then
