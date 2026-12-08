@@ -10,6 +10,12 @@
 
 set -u
 
+# The suite often runs inside an agent session, whose AGENT_* variables
+# (AGENT_CLAUDE_CONFIG, AGENT_STARTUP_PROMPT_DIR, ...) would change what the
+# provisioners, hooks and agent under test do. Each test sets the ones it
+# needs.
+while read -r v; do unset "$v"; done < <(compgen -e | grep '^AGENT_')
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AGENT="${AGENT:-$ROOT/agent}"
 
