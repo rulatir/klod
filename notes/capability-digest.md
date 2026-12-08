@@ -15,13 +15,15 @@ whole session and never read.
       input and output fields of the Claude Code hooks docs. Transcripts
       are never read: their format is not documented.
 - [x] Tool search stays on. Full schemas still load on demand.
-- [ ] At session start the context holds a one-line purpose for every tool
+- [x] At session start the context holds a one-line purpose for every tool
       of the `http` and `sse` servers in `.claude.json` (`agent-github`,
       `agent-changelist`, phpstorm), from their own `tools/list`.
       Built: `~/.claude/hooks/capability_digest.py`, registered as three
       `SessionStart` parts in `~/.claude/settings.json`. A dry run on
-      2026-12-07 gave 116 tools in 2 parts. Open until a real session start
-      shows the digest.
+      2026-12-07 gave 116 tools in 2 parts. Shown at a real session start on
+      2026-12-08 (source resume): 116 tools of 3 servers in 2 parts. At a
+      later resume the same day phpstorm was not answering; the digest
+      listed the 28 tools of the other 2 servers and named the failure.
 - [ ] Everything a hook injects at session start is injected again after
       compaction. `sandbox_check.sh`, `memory_recall.py` and
       `capability_digest.py` run on every `SessionStart` source. Open until
