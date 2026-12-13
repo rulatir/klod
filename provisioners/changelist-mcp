@@ -144,7 +144,23 @@ fi
 ENTRY_NAME=agent-changelist
 ENTRY=$(jq -nc --arg url "$URL" --arg auth "Bearer $KEY" \
     '{type: "http", url: $url, headers: {Authorization: $auth}}')
-if [[ "${AGENT_CLAUDE_CONFIG:-}" != built || -z "${CLAUDE_CONFIG_DIR:-}" ]]; then
+if [[ "${AGENT_UI:-claude-desktop}" == openchamber ]]; then
+    # OpenCode: an entry in this run's server config (lib/opencode-fragment).
+    if "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../lib/opencode-fragment" changelist-mcp "$ENTRY_NAME" \
+        '{"type":"remote","url":"{env:AGENT_CHANGELIST_MCP_URL}","oauth":false,"headers":{"Authorization":"Bearer {env:AGENT_CHANGELIST_MCP_KEY}"}}'; then
+        say "added the MCP server entry $ENTRY_NAME to this run's OpenCode config"
+    else
+        problem "could not add the MCP server entry $ENTRY_NAME to this run's OpenCode config"
+    fi
+    # The PhpStorm MCP server (Claude Code had it in its own config) gives the
+    # agent the IDE tools that complement the changelist server.
+    if "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../lib/opencode-fragment" phpstorm phpstorm \
+        "$(jq -nc --arg url "$PHPSTORM_URL" '{type:"remote",url:$url,oauth:false}')"; then
+        say "added the MCP server entry phpstorm to this run's OpenCode config"
+    else
+        problem "could not add the MCP server entry phpstorm to this run's OpenCode config"
+    fi
+elif [[ "${AGENT_CLAUDE_CONFIG:-}" != built || -z "${CLAUDE_CONFIG_DIR:-}" ]]; then
     problem "agent built no per-project Claude Code config for this run, so the MCP server entry $ENTRY_NAME is not added"
 elif ! command -v claude >/dev/null 2>&1; then
     problem "claude is not on PATH, so the MCP server entry $ENTRY_NAME is not added"

@@ -19,6 +19,14 @@ while read -r v; do unset "$v"; done < <(compgen -e | grep '^AGENT_')
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AGENT="${AGENT:-$ROOT/agent}"
 
+# Every run is appended to scrap/agent-tests.log (gitignored), and still goes
+# to the terminal. A failure stays readable after the terminal output is
+# gone.
+LOG="$ROOT/scrap/agent-tests.log"
+mkdir -p -- "${LOG%/*}" || { echo "FATAL: cannot create ${LOG%/*}" >&2; exit 2; }
+exec > >(tee -a -- "$LOG") 2>&1
+echo "=== agent-tests $(date '+%Y-%m-%d %H:%M:%S%z') ==="
+
 PASS=0
 FAIL=0
 SKIP=0
@@ -185,6 +193,89 @@ expect "unknown provisioner stops" 1 "no provisioner p9" "$D" \
   $'command = true\nklod = no\nprovision = p9'
 expect "settings for an unlisted provisioner stop" 1 "settings for p2" "$D" \
   $'command = true\nklod = no\nprovision = p1\np2.k = v'
+echo
+
+echo "[profiles] sections, inheritance, [agent] default, provision edits"
+for p in p5 p6 p7; do
+  cp "$PROV/p1" "$PROV/$p"
+  sed -i "s/p1:/$p:/" "$PROV/$p"
+done
+D=$(new_fixture)
+RC_BASE=$'[agent]\ndefault = b\n\n[a]\nklod = no\ncommand = echo from-a\nenv.AGENT_TEST_X = ax\n\n[b : a]\ncommand = echo from-b\n\n[c : b]\nenv.AGENT_TEST_X = cx\ncommand = printenv AGENT_TEST_X'
+expect "no argument runs [agent]'s default" 0 "from-b" "$D" "$RC_BASE"
+expect "the first argument selects the profile" 0 "from-a" "$D" "$RC_BASE" a
+expect "arguments after -- go to the command" 0 "from-a x y" "$D" "$RC_BASE" a -- x y
+expect "-- alone runs the default with arguments" 0 "from-b z" "$D" "$RC_BASE" -- z
+expect "a word after the profile without -- stops" 1 "usage: agent [<profile>]" "$D" "$RC_BASE" a x
+expect "a child's key replaces the inherited value" 0 "cx" "$D" "$RC_BASE" c
+expect "an unknown profile stops and lists the profiles" 1 "no profile q in .agentrc; profiles: a b c" "$D" "$RC_BASE" q
+expect "[agent] is not a profile" 1 "no profile agent" "$D" "$RC_BASE" agent
+expect "no argument and no default stops" 1 "names no default; profiles: a" "$D" \
+  $'[a]\nklod = no\ncommand = true'
+expect "a key before the first header stops" 1 ".agentrc:1: a key outside any section" "$D" \
+  $'klod = no\n[a]\ncommand = true'
+expect "a missing parent stops" 1 "profile a extends z, which does not exist" "$D" \
+  $'[a : z]\nklod = no\ncommand = true' a
+expect "a cycle stops" 1 "extends itself through its parents" "$D" \
+  $'[a : b]\nklod = no\ncommand = true\n[b : a]\nklod = no' a
+expect "a section twice stops" 1 "section [a] appears twice" "$D" \
+  $'[a]\ncommand = true\n[a]\nklod = no' a
+expect "[agent] takes only default" 1 "[agent] takes only 'default = <profile>'" "$D" \
+  $'[agent]\nklod = no\n[a]\ncommand = true' a
+expect "a key twice in one section stops" 1 "klod is set twice" "$D" \
+  $'[a]\nklod = no\nklod = no\ncommand = true' a
+expect "a profile without a command stops" 1 "profile a has no command" "$D" \
+  $'[a]\nklod = no' a
+expect "the key profile stops in a file with sections" 1 "the state directory's key is state" "$D" \
+  $'[a]\nklod = no\ncommand = true\nprofile = x' a
+name="${D##*/}"; name="${name//[^A-Za-z0-9_-]/_}"
+expect "state names the state directory" 0 "s1|$XCONF/claude-agent/profiles/s1" "$D" \
+  $'[a]\nklod = no\nstate = s1\ncommand = bash -c' a -- 'echo "$AGENT_PROFILE|$AGENT_PROFILE_DIR"'
+expect "ui defaults to claude-desktop; AGENT_RC_PROFILE names the profile" 0 "claude-desktop|a|built" "$D" \
+  $'[a]\nklod = no\ncommand = bash -c' a -- 'echo "$AGENT_UI|$AGENT_RC_PROFILE|${AGENT_CLAUDE_CONFIG-}"'
+expect "a file without sections has ui claude-desktop and no AGENT_RC_PROFILE" 0 "claude-desktop||" "$D" \
+  $'klod = no\ncommand = bash -c' 'echo "$AGENT_UI|$AGENT_RC_PROFILE|"'
+out=$(XDG_RUNTIME_DIR="$D" run_agent "$D" $'[a]\nklod = no\nui = openchamber\ncommand = bash -c' a -- \
+  'echo "$AGENT_UI|${AGENT_CLAUDE_CONFIG-none}|$AGENT_OPENCODE_CONFIG_DIR"; [[ -d $AGENT_OPENCODE_CONFIG_DIR ]] && echo isdir')
+[[ "$out" == *"openchamber|none|$D/agent-opencode/"*$'\nisdir'* ]] \
+  && ok "ui = openchamber: no Claude Code config, a per-run OpenCode config directory" \
+  || nope "ui = openchamber: no Claude Code config, a per-run OpenCode config directory" "$out"
+
+# prov_order <name> <expected chain lines> <rc>: checks the provisioners'
+# order by their output lines.
+prov_order() {
+  local out
+  out=$(run_agent "$D" "$3" a)
+  [[ "$out" == *"$2"$'\ncmd'* ]] && ok "$1" || nope "$1" "$out"
+}
+PB=$'[c]\nklod = no\ncommand = echo cmd\nprovision = p1 $s p2\n[a : c]\n'
+prov_order "slots do not appear in the chain" $'p1: \np2: ' "$PB"
+prov_order "x:\$s inserts before the slot" $'p1: \np5: \np2: ' "$PB"$'provision: p5:$s'
+prov_order "\$s:x inserts after the slot" $'p1: \np5: \np2: ' "$PB"$'provision: $s:p5'
+prov_order "x appends" $'p1: \np2: \np5: ' "$PB"$'provision: p5'
+prov_order "0:x prepends" $'p5: \np1: \np2: ' "$PB"$'provision: 0:p5'
+prov_order "an existing item moves" $'p2: \np1: ' "$PB"$'provision: 0:p2'
+prov_order "an existing item moves to the end" $'p2: \np1: ' "$PB"$'provision: p1'
+prov_order "\$s:\$new inserts a new slot after \$s" $'p1: \np5: \np6: \np2: ' \
+  "$PB"$'provision: $s:$t\nprovision: p6:$t\nprovision: p5:$s'
+prov_order "\$new:\$s inserts a new slot before \$s" $'p1: \np6: \np5: \np2: ' \
+  "$PB"$'provision: $t:$s\nprovision: p6:$t\nprovision: $t:p5'
+prov_order "0:\$new prepends a slot" $'p6: \np1: \np2: ' "$PB"$'provision: 0:$t\nprovision: $t:p6'
+prov_order "provision = replaces the inherited list" $'p7: ' "$PB"$'provision = p7'
+expect "both slots existing stops" 1 "in \$s:\$s2 exactly one slot must exist" "$D" \
+  "$PB"$'provision: $s2\nprovision: $s:$s2' a
+expect "neither slot existing stops" 1 "exactly one slot must exist" "$D" \
+  "$PB"$'provision: $x:$y' a
+expect "an existing slot does not move" 1 "slot \$s exists; slots do not move" "$D" \
+  "$PB"$'provision: $s' a
+expect "two items stop" 1 "names two items" "$D" "$PB"$'provision: p5:p1' a
+expect "x:0 stops" 1 "write 0:p5" "$D" "$PB"$'provision: p5:0' a
+expect "a missing slot stops" 1 "no slot \$z" "$D" "$PB"$'provision: p5:$z' a
+expect "provision = after an edit stops" 1 "provision = comes before" "$D" \
+  "$PB"$'provision: p5\nprovision = p1' a
+expect "a name twice in provision = stops" 1 "p1 is listed twice" "$D" \
+  $'[a]\nklod = no\ncommand = true\nprovision = p1 p1' a
+expect "an unknown provisioner from an edit stops" 1 "no provisioner p9" "$D" "$PB"$'provision: p9' a
 echo
 
 echo "[startup prompt] items from provisioners reach hooks/startup-prompt as one text"
@@ -509,6 +600,143 @@ out=$(gm_run --server=no-such-mcp-server -- true); st=$?
 out=$(gm_run --toolsets='repos;rm' -- true); st=$?
 [[ $st -ne 0 && "$out" == *"toolsets must be names"* ]] && ok "github-mcp: a malformed toolsets list stops" \
   || nope "github-mcp: a malformed toolsets list stops" "status $st, output: $out"
+mkdir "$M/oc"
+: > "$M/claude-calls"
+AGENT_UI=openchamber AGENT_OPENCODE_CONFIG_DIR="$M/oc" gm_run -- true >/dev/null
+frag=$(jq -c '.mcp.servers["agent-github"]' "$M/oc/github-mcp.json" 2>&1)
+[[ "$frag" == '{"type":"remote","url":"{env:AGENT_GITHUB_MCP_URL}","oauth":false,"headers":{"Authorization":"Bearer {env:AGENT_GITHUB_MCP_KEY}"}}' \
+   && ! -s "$M/claude-calls" ]] \
+  && ok "ui = openchamber: an OpenCode fragment that names the two variables; claude is not called" \
+  || nope "ui = openchamber: an OpenCode fragment that names the two variables; claude is not called" "$frag; calls: $(cat "$M/claude-calls")"
+echo
+
+echo "[opencode-config] run config for OpenCode (stand-in opencode)"
+OC="$ROOT/provisioners/opencode-config"
+O=$(new_fixture)
+mkdir -p "$O/bin" "$O/proj/.claude" "$O/mem" "$O/oc" "$O/prompt"
+echo "# index" > "$O/mem/MEMORY.md"
+printf '{"autoMemoryDirectory": "%s"}\n' "$O/mem" > "$O/proj/.claude/settings.local.json"
+printf '{"mcp":{"servers":{"a":{"type":"remote","url":"u"}}},"instructions":["x.md"]}\n' > "$O/oc/one.json"
+printf '{"mcp":{"servers":{"b":{"type":"local","command":["c"]}}}}\n' > "$O/oc/two.json"
+# Stand-in opencode: `debug config` records its arguments and lists the file
+# of OPENCODE_CONFIG as a config source, unless $O/hide-config exists.
+cat > "$O/bin/opencode" <<EOF
+#!/usr/bin/env python3
+import json, os, sys
+a = sys.argv[1:]
+if a[:2] != ["debug", "config"]:
+    sys.exit(2)
+open("$O/debug-args", "w").write(" ".join(a))
+sources = [{"type": "document", "path": "/global/opencode.json"}]
+if not os.path.exists("$O/hide-config") and os.environ.get("OPENCODE_CONFIG"):
+    sources.append({"type": "document", "path": os.environ["OPENCODE_CONFIG"]})
+print(json.dumps(sources))
+EOF
+chmod +x "$O/bin/opencode"
+# oc_run <args...>: the provisioner with the fixture.
+oc_run() {
+  (cd "$O/proj" && env AGENT_OPENCODE_CONFIG_DIR="$O/oc" AGENT_STARTUP_PROMPT_DIR="$O/prompt" \
+    PATH="$O/bin:$PATH" "$OC" "$@" 2>&1)
+}
+out=$(oc_run -- printenv OPENCODE_CONFIG); st=$?
+[[ $st -eq 0 && "$out" == *$'\n'"$O/oc/opencode.json"* ]] \
+  && ok "the command runs with OPENCODE_CONFIG set to the run config" \
+  || nope "the command runs with OPENCODE_CONFIG set to the run config" "status $st, output: $out"
+cfg=$(jq -c '[(.mcp.servers | keys), .instructions]' "$O/oc/opencode.json" 2>&1)
+[[ "$cfg" == "[[\"a\",\"b\"],[\"x.md\",\"$O/mem/MEMORY.md\",\"$O/prompt/*.md\"]]" ]] \
+  && ok "the run config merges the fragments and lists MEMORY.md and the startup prompt items" \
+  || nope "the run config merges the fragments and lists MEMORY.md and the startup prompt items" "$cfg"
+[[ "$(cat "$O/debug-args" 2>/dev/null)" == "debug config --standalone" ]] \
+  && ok "the check asks a private OpenCode server for its config sources" \
+  || nope "the check asks a private OpenCode server for its config sources" "$(cat "$O/debug-args" 2>&1)"
+out=$(oc_run -- bash -c 'exit 7'); st=$?
+[[ $st -eq 7 ]] && ok "opencode-config exits with the command's status" \
+  || nope "opencode-config exits with the command's status" "status $st, output: $out"
+touch "$O/hide-config"
+out=$(oc_run -- bash -c 'echo command-ran'); st=$?
+[[ $st -ne 0 && "$out" == *"does not load $O/oc/opencode.json"* && "$out" != *command-ran* ]] \
+  && ok "OpenCode not listing the run config stops the run before the command" \
+  || nope "OpenCode not listing the run config stops the run before the command" "status $st, output: $out"
+rm -f "$O/hide-config"
+out=$(oc_run --x=1 -- true); st=$?
+[[ $st -ne 0 && "$out" == *"unknown setting --x=1"* ]] && ok "opencode-config: an unknown setting stops" \
+  || nope "opencode-config: an unknown setting stops" "status $st, output: $out"
+out=$(cd "$O/proj" && env -u AGENT_OPENCODE_CONFIG_DIR PATH="$O/bin:$PATH" "$OC" -- true 2>&1); st=$?
+[[ $st -ne 0 && "$out" == *"AGENT_OPENCODE_CONFIG_DIR is unset"* ]] \
+  && ok "opencode-config stops outside a profile with ui = openchamber" \
+  || nope "opencode-config stops outside a profile with ui = openchamber" "status $st, output: $out"
+echo
+
+echo "[openchamber-open] session in the project directory (stand-in app and server)"
+OO="$ROOT/lib/openchamber-open"
+C=$(new_fixture)
+mkdir -p "$C/bin" "$C/data" "$C/proj"
+# Stand-in openchamber-desktop: with an openchamber:// argument it records
+# the link and exits. Otherwise it serves /api/system/info (its own pid),
+# GET /api/session (the sessions in $C/sessions.json) and POST /api/session
+# (records the body, answers a session at the body's location), and exits
+# when a link has been recorded.
+cat > "$C/bin/openchamber-desktop" <<EOF
+#!/usr/bin/env python3
+import http.server, json, os, sys, threading, time
+if len(sys.argv) > 1 and sys.argv[1].startswith("openchamber://"):
+    open("$C/link", "w").write(sys.argv[1])
+    sys.exit(0)
+class H(http.server.BaseHTTPRequestHandler):
+    def reply(self, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.path == "/api/system/info":
+            self.reply({"runtime": "desktop", "pid": os.getpid()})
+        elif self.path.startswith("/api/session"):
+            open("$C/list-query", "w").write(self.path)
+            self.reply({"data": json.load(open("$C/sessions.json"))})
+        else:
+            self.send_error(404)
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        open("$C/post-body", "w").write(json.dumps(body))
+        self.reply({"data": {"id": "ses_new", "location": body["location"]}})
+    def log_message(self, *a):
+        pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+while not os.path.exists("$C/link"):
+    time.sleep(0.1)
+EOF
+chmod +x "$C/bin/openchamber-desktop"
+oo_run() {
+  rm -f "$C/link" "$C/post-body" "$C/list-query"
+  (cd "$C/proj" && env OPENCHAMBER_DATA_DIR="$C/data" PATH="$C/bin:$PATH" timeout 30 "$OO" openchamber-desktop 2>&1)
+}
+echo '[]' > "$C/sessions.json"
+out=$(oo_run); st=$?
+[[ $st -eq 0 && "$(cat "$C/link" 2>/dev/null)" == "openchamber://session/ses_new" \
+   && "$(cat "$C/post-body" 2>/dev/null)" == "{\"location\": {\"directory\": \"$C/proj\"}}" ]] \
+  && ok "no session in the project: one is created with location.directory = the current directory, and opened" \
+  || nope "no session in the project: one is created with location.directory = the current directory, and opened" "status $st, link $(cat "$C/link" 2>&1), body $(cat "$C/post-body" 2>&1), output: $out"
+[[ "$(cat "$C/list-query" 2>/dev/null)" == "/api/session?directory=${C//\//%2F}%2Fproj" ]] \
+  && ok "the sessions are listed with the directory filter" \
+  || nope "the sessions are listed with the directory filter" "$(cat "$C/list-query" 2>&1)"
+printf '[{"id":"ses_old","location":{"directory":"%s"},"time":{"updated":1}},{"id":"ses_late","location":{"directory":"%s"},"time":{"updated":5}},{"id":"ses_other","location":{"directory":"/elsewhere"},"time":{"updated":9}}]\n' \
+  "$C/proj" "$C/proj" > "$C/sessions.json"
+out=$(oo_run); st=$?
+[[ $st -eq 0 && "$(cat "$C/link" 2>/dev/null)" == "openchamber://session/ses_late" && ! -e "$C/post-body" ]] \
+  && ok "the latest session in the project is opened, and none is created" \
+  || nope "the latest session in the project is opened, and none is created" "status $st, link $(cat "$C/link" 2>&1), output: $out"
+out=$(cd "$C/proj" && env OPENCHAMBER_DATA_DIR="$C/data" PATH="$C/bin:$PATH" "$OO" true 2>&1); st=$?
+[[ $st -ne 0 && "$out" == *"exited with status 0 before its server answered"* ]] \
+  && ok "a command that exits before its server answers (hand-over) stops with a message" \
+  || nope "a command that exits before its server answers (hand-over) stops with a message" "status $st, output: $out"
+out=$(cd "$C/proj" && env -u OPENCHAMBER_DATA_DIR "$OO" true 2>&1); st=$?
+[[ $st -ne 0 && "$out" == *"OPENCHAMBER_DATA_DIR is unset"* ]] \
+  && ok "openchamber-open stops without OPENCHAMBER_DATA_DIR" \
+  || nope "openchamber-open stops without OPENCHAMBER_DATA_DIR" "status $st, output: $out"
 echo
 
 echo "[install] lib/agent-install with stand-ins for pacman, yay, paru and curl"
@@ -686,6 +914,22 @@ lw_wait 4
 kill -0 "$GRAND_PID" 2>/dev/null \
   && { nope "processes left after term_timeout get SIGKILL" "pid $GRAND_PID alive, status $st; $(cat "$W/out")"; kill -9 "$GRAND_PID"; } \
   || ok "processes left after term_timeout get SIGKILL"
+
+# A process that detaches from the command (setsid, its parent exits) stays
+# a descendant of the subreaper; when the command exits by itself, it gets
+# SIGTERM, and SIGKILL after term_timeout when it ignores SIGTERM.
+rm -f "$W/pid" "$W/pid2" "$W/out"
+"$LW" --kwin=no --grace=0.3 --term_timeout=1 -- bash -c \
+  'setsid bash -c "echo \$\$ > \"\$0\"; exec sleep 300" "$0" & setsid bash -c "trap \"\" TERM; echo \$\$ > \"\$0\"; while :; do sleep 0.1; done" "$1" & sleep 0.5' \
+  "$W/pid" "$W/pid2" 2>"$W/out" &
+LW_PID=$!
+for _ in $(seq 50); do [[ -s "$W/pid" && -s "$W/pid2" ]] && break; sleep 0.1; done
+DET1=$(cat "$W/pid" 2>/dev/null); DET2=$(cat "$W/pid2" 2>/dev/null)
+lw_wait 5
+alive=$(for p in $DET1 $DET2; do kill -0 "$p" 2>/dev/null && echo "$p"; done)
+[[ "$st" == 0 && -z "$alive" && "$(cat "$W/out")" == *"processes it left"* ]] \
+  && ok "the command exits: processes that detached from it get SIGTERM, then SIGKILL" \
+  || { nope "the command exits: processes that detached from it get SIGTERM, then SIGKILL" "status $st, alive: $alive; $(cat "$W/out")"; kill -9 $alive 2>/dev/null; }
 
 out=$("$LW" --colour=red -- true 2>&1); st=$?
 [[ $st -ne 0 && "$out" == *"unknown setting --colour=red"* ]] && ok "last-window: unknown setting stops" \
@@ -945,15 +1189,6 @@ else
     && ok "git = read: git status works, git config fails" \
     || nope "git = read: git status works, git config fails" "$out"
 
-  # exec-grant: under git = read, the bound executable may change the
-  # repository and a plain command may not.
-  printf 'n\n' > "$D/new"
-  out=$(run_agent "$D" $'command = bash -c\nklod = yes\ngit = read\nexec-grant = test/grant-probe git-write' \
-    '"$0" new; git config klodtest.key2 v >/dev/null 2>&1; echo "config=$?"' "$ROOT/test/grant-probe" | tail -n 2 | tr '\n' ' ')
-  [[ "$out" == "add=0 "* && "$out" != *"config=0"* ]] \
-    && ok "exec-grant: the bound executable adds a file, a plain command still cannot change the repository" \
-    || nope "exec-grant: the bound executable adds a file, a plain command still cannot change the repository" "$out"
-
   # Startup prompt: a process inside the sandbox removes a resolved item.
   out=$(run_agent "$D" $'command = bash -c\nklod = yes\nprovision = p3' \
     'rm "$AGENT_STARTUP_PROMPT_DIR/p3.md" && ls -A "$AGENT_STARTUP_PROMPT_DIR" | wc -l' | tail -n 1)
@@ -992,12 +1227,10 @@ out=$(run_agent "$D" $'command = bash -c\nklod = no\nenv.CLAUDE_CONFIG_DIR = /no
   && ok "env.CLAUDE_CONFIG_DIR in .agentrc turns the build off" \
   || nope "env.CLAUDE_CONFIG_DIR in .agentrc turns the build off" "$out"
 
-expect "exec-grant with klod = no stops" 1 "exec-grant needs klod = yes" \
-  "$D" $'command = true\nklod = no\nexec-grant = test/grant-probe git-write'
-expect "exec-grant without a right stops" 1 "exec-grant needs <exe> <right>" \
-  "$D" $'command = true\nklod = no\nexec-grant = test/grant-probe'
-expect "exec-grant with an absolute path stops" 1 "must be a path relative" \
-  "$D" $'command = true\nklod = no\nexec-grant = /bin/true git-write'
+expect "restrict-exec with klod = no stops" 1 "restrict-exec needs klod = yes" \
+  "$D" $'command = true\nklod = no\nrestrict-exec = /usr/bin/opencode'
+expect "restrict-exec with a relative path stops" 1 "restrict-exec needs an absolute path" \
+  "$D" $'command = true\nklod = no\nrestrict-exec = opencode'
 echo
 
 echo "[artifact-reader]"

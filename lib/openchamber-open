@@ -1,0 +1,180 @@
+#!/usr/bin/python3 -I
+"""openchamber-open <openchamber-desktop command> [args...]
+
+The command of an .agentrc profile with ui = openchamber, for example
+    command = /home/rulatir/projects/klod/lib/openchamber-open openchamber-desktop
+It runs where the command runs, so inside klod when klod = yes, and opens
+OpenChamber on a session in the current directory, the project directory.
+
+1. Starts the command as its child.
+2. Finds this run's OpenChamber server: a process whose environment holds
+   this run's OPENCHAMBER_DATA_DIR and that listens on a loopback port
+   answering GET /api/system/info with its own pid.
+3. Takes the most recently updated session whose directory is the current
+   directory (OpenCode's session.list, query parameter directory), or
+   creates one there (OpenCode's session.create, body field location,
+   {"location": {"directory": <dir>}}). The OpenChamber server passes these
+   requests to the OpenCode server it manages.
+4. Opens the session: runs <command> openchamber://session/<id>, which
+   hands the link to the running instance.
+5. Waits for the command and exits with its status.
+
+Steps 2 to 4 rest on behaviour that OpenChamber does not document; see
+notes/upstream-reports.md, "OpenChamber". When the server of this run does
+not answer within START_TIMEOUT seconds, for example because the start
+handed over to an instance that already runs, the program stops the command
+and exits with a message. Design: notes/agent-plan.md, "OpenChamber".
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+START_TIMEOUT = 60
+LINK_TIMEOUT = 20
+
+
+def say(msg):
+    print(f"[{time.strftime('%T')}] openchamber-open: {msg}", file=sys.stderr, flush=True)
+
+
+def die(msg):
+    say("ERROR: " + msg)
+    sys.exit(1)
+
+
+def run_pids(data_dir):
+    """Pids of processes whose environment holds OPENCHAMBER_DATA_DIR=data_dir."""
+    want = f"OPENCHAMBER_DATA_DIR={data_dir}".encode()
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/environ", "rb") as f:
+                if want in f.read().split(b"\0"):
+                    found.append(int(entry))
+        except OSError:
+            continue
+    return found
+
+
+def listening_ports(pids):
+    """Loopback TCP ports that the given pids listen on, from ss."""
+    try:
+        out = subprocess.run(["ss", "-ltnpH"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    ports = []
+    for line in out.splitlines():
+        fields = line.split()
+        if len(fields) < 4 or not any(f"pid={p}," in line for p in pids):
+            continue
+        host, _, port = fields[3].rpartition(":")
+        if host in ("127.0.0.1", "[::1]", "localhost") and port.isdigit():
+            ports.append((int(port), [p for p in pids if f"pid={p}," in line]))
+    return ports
+
+
+def request(url, method="GET", body=None):
+    """Returns (status, parsed JSON or None); status 0 when nothing answers."""
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers={"Content-Type": "application/json"} if data else {})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            raw = resp.read()
+            status = resp.status
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except (urllib.error.URLError, OSError):
+        return 0, None
+    try:
+        return status, json.loads(raw)
+    except ValueError:
+        return status, None
+
+
+def find_server(data_dir, child):
+    deadline = time.monotonic() + START_TIMEOUT
+    while time.monotonic() < deadline:
+        if child.poll() is not None:
+            die(f"{child.args[0]} exited with status {child.returncode} before its server answered. "
+                "When OpenChamber already runs, a new start hands over to it; quit it and run agent again.")
+        for port, owners in listening_ports(run_pids(data_dir)):
+            status, info = request(f"http://127.0.0.1:{port}/api/system/info")
+            if status == 200 and isinstance(info, dict) and info.get("pid") in owners:
+                return f"http://127.0.0.1:{port}"
+        time.sleep(1)
+    child.terminate()
+    die(f"no OpenChamber server of this run (OPENCHAMBER_DATA_DIR={data_dir}) answered within "
+        f"{START_TIMEOUT} s. When OpenChamber already runs, a new start hands over to it; "
+        "quit it and run agent again.")
+
+
+def project_session(base, directory):
+    """Id of the latest session in directory, or of a new one there."""
+    query = urllib.parse.urlencode({"directory": directory})
+    status, listed = request(f"{base}/api/session?{query}")
+    sessions = listed.get("data", []) if status == 200 and isinstance(listed, dict) else []
+    sessions = [s for s in sessions if isinstance(s, dict)
+                and (s.get("location") or {}).get("directory") == directory and s.get("id")]
+    if sessions:
+        latest = max(sessions, key=lambda s: (s.get("time") or {}).get("updated", 0))
+        say(f"session {latest['id']} in {directory}")
+        return latest["id"]
+    status, created = request(f"{base}/api/session", "POST", {"location": {"directory": directory}})
+    session = created.get("data") if status == 200 and isinstance(created, dict) else None
+    if not isinstance(session, dict) or not session.get("id"):
+        return None
+    where = (session.get("location") or {}).get("directory")
+    if where != directory:
+        say(f"WARNING: the new session {session['id']} is in {where}, not in {directory}")
+    say(f"new session {session['id']} in {where}")
+    return session["id"]
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv:
+        die("usage: openchamber-open <openchamber-desktop command> [args...]")
+    data_dir = os.environ.get("OPENCHAMBER_DATA_DIR")
+    if not data_dir:
+        die("OPENCHAMBER_DATA_DIR is unset; set env.OPENCHAMBER_DATA_DIR in the .agentrc profile")
+    directory = os.getcwd()
+
+    child = subprocess.Popen(argv)
+
+    def forward(signum, _frame):
+        try:
+            child.send_signal(signum)
+        except ProcessLookupError:
+            pass
+
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, forward)
+
+    base = find_server(data_dir, child)
+    say(f"OpenChamber server {base}")
+    sid = project_session(base, directory)
+    if sid:
+        link = f"openchamber://session/{sid}"
+        try:
+            subprocess.run([argv[0], link], timeout=LINK_TIMEOUT,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            say(f"opened {link}")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            say(f"WARNING: opening {link} failed: {e}")
+    else:
+        say(f"WARNING: no session in {directory}: the server refused to list or create one")
+    sys.exit(child.wait())
+
+
+if __name__ == "__main__":
+    main()

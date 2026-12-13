@@ -284,7 +284,8 @@ existing `.agentrc`.
 | Key | Value | Default |
 |---|---|---|
 | `command` | agent command line, split on whitespace | required |
-| `profile` | profile name, `[A-Za-z0-9_-]+` | the current directory's name |
+| `ui` | program identifier, `[A-Za-z0-9_-]+`, exported as `AGENT_UI` | `claude-desktop` |
+| `state` | state directory name, `[A-Za-z0-9_-]+`; `profile` in a file without sections | the current directory's name |
 | `klod` | `yes` or `no` | `yes` |
 | `docker` | `yes` or `no`. With `no`, no process started by the command reaches the Docker daemon: `agent` passes `--no-docker` to klod, which starts the sandbox without the group `docker`. Needs `klod = yes`. | `yes` |
 | `git` | `read` or `write`. With `read`, no process started by the command changes the Git repository of the current directory (commits, index, branches, config); commands that read it work. `agent` passes `--git-read-only` to klod, which denies writing under the repository's Git directory. Needs `klod = yes`. | `write` |
@@ -312,6 +313,159 @@ aws.credentials_file = internment/aws/credentials
 ```
 
 `.agentsdeny` then lists `.agentrc` and `.agentsdeny`.
+
+## Profiles in `.agentrc` (designed 2026-12-12)
+
+Requirement (user, 2026-12-12): one `.agentrc` holds several named profiles.
+A profile can extend another profile and override its settings. `agent
+[<profile>]` selects a profile, and a general section names the default.
+thenard and cerise get `[common]` (today's settings without the program)
+and the derived profiles `[claude]` (claude-desktop) and `[open]`
+(OpenCode; first opencode-desktop, now OpenChamber, see "OpenChamber").
+Provisioners support both programs where relevant.
+
+### Format
+
+```
+[agent]
+default = claude
+
+[common]
+klod = yes
+provision = sideshow aws github-mcp changelist-mcp last-window $ui
+
+[claude : common]
+ui = claude-desktop
+command = claude-desktop --profile thenard
+provision: artifact-reader:$ui
+provision: claude-desktop:$ui
+
+[open : common]
+ui = openchamber
+command = ~/projects/klod/lib/openchamber-open openchamber-desktop
+provision: opencode-config:$ui
+env.OPENCHAMBER_DATA_DIR = ~/.config/claude-agent/profiles/thenard/openchamber
+env.OPENCODE_BINARY = /usr/bin/opencode
+```
+
+- `[<name>]` starts a profile; `[<name> : <parent>]` starts a profile that
+  extends `<parent>`. A name matches `[A-Za-z0-9_-]+`. A parent must exist,
+  and a cycle is an error.
+- `[agent]` is the general section. Its only key is `default`, the profile
+  that `agent` runs without an argument. `[agent]` is not a profile.
+- A file without any section header is one profile, read as before
+  (requirement 10 of "Continuity with `~/.claude`"). In a file with
+  sections, a key line before the first header is an error.
+- Inside one section the rules of the flat format hold: a key set twice is
+  an error. A key that a profile sets replaces the value it inherits.
+  `restrict-exec` lines form one value: a profile that has any replaces all
+  inherited ones.
+- `ui` identifies the program for agent and the provisioners. agent exports
+  it as `AGENT_UI` without reading it. Default: `claude-desktop`, which is
+  the program of every `.agentrc` written before profiles. `command` is
+  still the command line, used as written (user, 2026-12-12: "Command used
+  verbatim, UI identifier used verbatim").
+- `state` replaces the key `profile`: the name of the state directory
+  `$XDG_CONFIG_HOME/claude-agent/profiles/<state>`, default the current
+  directory's name. All profiles of one `.agentrc` share it, so they share
+  tokens. A file without sections still accepts `profile`. The exported
+  names `AGENT_PROFILE` and `AGENT_PROFILE_DIR` do not change. agent
+  exports the selected section's name as `AGENT_RC_PROFILE`.
+- Command line: `agent [<profile>] [-- <args>...]` for a file with
+  sections; `<args>` are appended to `command`. A file without sections
+  takes `agent [<args>...]` as before. With no argument and no `default`,
+  agent stops and lists the profiles.
+
+### Editing `provision`
+
+`provision = <names>` replaces the inherited list. Edits are lines
+`provision: <spec>`, applied in file order on top of the inherited list.
+A section's `provision = …` line comes before its edit lines.
+
+- A word that starts with `$` is a slot: a named position in the list that
+  never appears in the chain. `0` is a predefined anchor: the beginning of
+  the list. Anchors are slots or `0`.
+- `provision: x` appends item `x`, or moves it to the end.
+- `provision: x:$s` inserts item `x` before slot `$s`, or moves it there.
+- `provision: $s:x` inserts item `x` after slot `$s`, or moves it there.
+- `provision: 0:x` inserts item `x` at the beginning, or moves it there.
+- `provision: $s` appends a new slot. `provision: 0:$s` prepends a new
+  slot. In `provision: $a:$b`, exactly one of `$a` and `$b` must already
+  exist: it is the anchor, and the other one is inserted as a new slot.
+- Slots do not move: placing a slot that exists is an error. To rearrange
+  slots, a profile sets `provision = …` again (user, 2026-12-12).
+- Errors: an anchor that does not exist; two items (`x:y`); an item after
+  `0` written as `x:0`; a name twice in `provision = …`.
+
+### OpenChamber
+
+Facts (checked 2026-12-12; opencode 2.5.0, OpenChamber 2.10.0):
+
+- OpenCode V2 is client and server: a server runs every shell command,
+  file edit and MCP call. opencode-desktop uses the shared background
+  service (`opencode serve --service`, outside any sandbox, without the
+  run's environment) and documents no way to choose another server except
+  pasting a pairing link. It also hands a second start over to a running
+  instance, and documents no setting of its own for its data directory.
+  The user ruled it out (2026-12-12).
+- OpenChamber (AUR `openchamber-desktop-bin`, chat-style UI): "OpenChamber
+  manages its own server on an allocated port"; `OPENCODE_BINARY` names the
+  opencode it runs; `OPENCHAMBER_DATA_DIR` "Overrides the OpenChamber data
+  directory"; "the thinking level has its own menu beside the model"
+  (docs.openchamber.dev/environment, release notes 2.10.0). Its launcher
+  `openchamber-desktop` execs the Electron app.
+- `OPENCODE_CONFIG=<file>` adds a config file. The V1 docs document it;
+  the V2 docs do not. `opencode debug config --standalone` lists the file.
+  `OPENCODE_CONFIG_DIR` replaces the global directory and is not used.
+
+Rejected on the way (user, 2026-12-12): a server per project with pairing
+by paste (not acceptable per run); deep links found in the app bundle (no
+reverse-engineered protocols); XDG_CONFIG_HOME for the app (reaches every
+program the app starts); a Chromium app window and a WebKitGTK window
+(no separate browsers, no writing clients); Zed (VS Code-style layout).
+CodeNomad uses the shared service; AionUi and DeepChat document no
+per-instance setting.
+
+Design:
+
+0. Project directory (user, 2026-12-12: a run from `~/projects/thenard`
+   works in `~/projects/thenard`, known to OpenChamber, not through prose
+   in a prompt). `lib/openchamber-open` is the command: it starts
+   `openchamber-desktop`, finds this run's OpenChamber server, takes the
+   latest session whose directory is `$PWD` or creates one there through
+   OpenCode's `session.create` field `location`, and opens it with
+   `openchamber://session/<id>`. OpenChamber then lists `$PWD` among its
+   projects. The parts that OpenChamber does not document are in
+   `notes/upstream-reports.md`. Real run 2026-12-12 against 2.10.0 in a
+   scratch folder: the folder became the project and the session's
+   directory.
+1. `[open]` runs `openchamber-desktop` (through `lib/openchamber-open`) as
+   the command, inside klod, with
+   `env.OPENCHAMBER_DATA_DIR` set to a directory per project in the state
+   directory and `env.OPENCODE_BINARY = /usr/bin/opencode`. The server that
+   OpenChamber starts is its child, so it runs inside klod with the run's
+   environment, and last-window stops it with the app.
+2. The provisioner `opencode-config`, at the `$ui` slot after the
+   provisioners that write fragments, writes the run config and exports
+   `OPENCODE_CONFIG`. Before the command it runs `opencode debug config
+   --standalone` and stops when the file is not among the config sources.
+3. Per-run OpenCode config: agent exports `AGENT_OPENCODE_CONFIG_DIR`
+   (`$XDG_RUNTIME_DIR/agent-opencode/<agent's PID>`) when `ui =
+   openchamber`. A provisioner adds MCP servers by writing
+   `<provisioner>.json` there (`lib/opencode-fragment`), an OpenCode config
+   fragment; `opencode-config` merges them into `opencode.json` there.
+4. The merged config lists under `instructions` the memory store's
+   `MEMORY.md` (the project's `autoMemoryDirectory`, else
+   `~/.claude/projects/<slug>/memory`) and the startup prompt items
+   (`$AGENT_STARTUP_PROMPT_DIR/*.md`). Nothing tells Savant to write
+   memories (user, 2026-12-12).
+5. agent builds the per-project Claude Code config only for `ui =
+   claude-desktop`.
+6. Provisioners by `AGENT_UI`: `github-mcp`, `changelist-mcp` and
+   `sideshow` write a fragment for `openchamber` and do what they do
+   today for `claude-desktop`. `claude-desktop` and `artifact-reader` are
+   listed only in `[claude]`. `aws`, `gh`, `phorge` and `last-window` do not
+   depend on the program.
 
 ## Chain
 
@@ -590,6 +744,12 @@ still alive after `term_timeout` seconds (default 10). SIGTERM to the whole
 tree at once (first version, 2026-10-29) killed Chromium's network process
 before it wrote the cookie store, and the login was lost; SIGTERM to the
 Electron main process lets the app quit in order.
+It is a child subreaper (prctl(2) `PR_SET_CHILD_SUBREAPER`), so a process
+that detaches from the command's tree stays its descendant and is killed
+with the tree. When the command exits by itself, the processes it left get
+SIGTERM, and SIGKILL after `term_timeout`. Found 2026-12-12: OpenChamber's
+server detaches (own session, parent `systemd --user` without a subreaper)
+and outlived the run together with its `opencode serve` and MCP servers.
 It stops before starting the command when the KWin script does not load,
 and kills the tree when no report comes in the first 10 seconds. The app's
 own close behaviour is unchanged: with the tray on, closing the window hides

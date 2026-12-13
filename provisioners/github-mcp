@@ -194,7 +194,13 @@ fi
 # same for every run.
 ENTRY_NAME=agent-github
 ENTRY='{"type":"http","url":"${AGENT_GITHUB_MCP_URL}","headers":{"Authorization":"Bearer ${AGENT_GITHUB_MCP_KEY}"}}'
-if ! command -v claude >/dev/null 2>&1; then
+if [[ "${AGENT_UI:-claude-desktop}" == openchamber ]]; then
+    # OpenCode: an entry in this run's server config (lib/opencode-fragment).
+    "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../lib/opencode-fragment" github-mcp "$ENTRY_NAME" \
+        '{"type":"remote","url":"{env:AGENT_GITHUB_MCP_URL}","oauth":false,"headers":{"Authorization":"Bearer {env:AGENT_GITHUB_MCP_KEY}"}}' \
+        && say "added the MCP server entry $ENTRY_NAME to this run's OpenCode config" \
+        || say "could not add the MCP server entry $ENTRY_NAME to this run's OpenCode config"
+elif ! command -v claude >/dev/null 2>&1; then
     say "claude is not on PATH: the MCP server entry $ENTRY_NAME is not added; add it by hand: $ENTRY"
 elif claude mcp get "$ENTRY_NAME" >/dev/null 2>&1; then
     say "the MCP server entry $ENTRY_NAME exists"

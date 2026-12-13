@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# opencode-fragment <provisioner> <server name> <server entry JSON>
+#
+# Writes the OpenCode config fragment
+#   {"mcp": {"servers": {"<server name>": <server entry>}}}
+# to $AGENT_OPENCODE_CONFIG_DIR/<provisioner>.json, which agent creates for a
+# run with ui = openchamber. The provisioner opencode-config merges the
+# fragments into the config of the run's OpenCode server. Values in the entry
+# can name environment variables as {env:NAME}; the server reads them from its
+# own environment. Design: notes/agent-plan.md, "OpenChamber".
+
+set -euo pipefail
+
+[[ $# -eq 3 ]] || { echo "usage: opencode-fragment <provisioner> <server name> <entry JSON>" >&2; exit 2; }
+: "${AGENT_OPENCODE_CONFIG_DIR:?opencode-fragment: AGENT_OPENCODE_CONFIG_DIR is unset; run it through agent with ui = openchamber}"
+[[ "$1" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "opencode-fragment: invalid provisioner name $1" >&2; exit 2; }
+
+jq -n --arg name "$2" --argjson entry "$3" '{mcp: {servers: {($name): $entry}}}' \
+    > "$AGENT_OPENCODE_CONFIG_DIR/$1.json"

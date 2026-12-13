@@ -1,0 +1,162 @@
+#!/usr/bin/python3 -I
+"""opencode-config -- <command> [args...]
+
+agent provisioner for profiles whose UI runs OpenCode (ui = openchamber).
+It writes this run's OpenCode config and runs <command> with
+OPENCODE_CONFIG set to it. OpenCode servers that <command> starts, for
+example the one OpenChamber starts for itself, read it from their
+environment.
+
+The config, $AGENT_OPENCODE_CONFIG_DIR/opencode.json, merges the fragments
+that earlier provisioners wrote to that directory (lib/opencode-fragment),
+key by key, and lists under "instructions":
+- MEMORY.md of the project's memory directory: autoMemoryDirectory from the
+  project's .claude/settings.local.json or .claude/settings.json, else
+  ~/.claude/projects/<project path with each non-alphanumeric character
+  replaced by ->/memory;
+- the startup prompt items, $AGENT_STARTUP_PROMPT_DIR/*.md.
+
+OpenCode's V1 docs describe OPENCODE_CONFIG; the V2 docs do not. Before
+<command> starts, the provisioner runs `opencode debug config --standalone`
+with the variable set and stops when the config sources it lists do not
+include the file.
+
+Put it after the provisioners that write fragments (github-mcp,
+changelist-mcp, sideshow). It has no settings and exits with <command>'s
+status. Design: notes/agent-plan.md, "OpenChamber".
+"""
+
+import glob
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+CHECK_TIMEOUT = 60
+
+
+def say(msg):
+    print(f"[{time.strftime('%T')}] opencode-config provisioner: {msg}", file=sys.stderr, flush=True)
+
+
+def die(msg):
+    say("ERROR: " + msg)
+    sys.exit(1)
+
+
+def deep_merge(into, frm):
+    """Merges the JSON object frm into the JSON object into, key by key."""
+    for key, value in frm.items():
+        if isinstance(value, dict) and isinstance(into.get(key), dict):
+            deep_merge(into[key], value)
+        else:
+            into[key] = value
+
+
+def memory_dir(project):
+    """Returns the memory directory that Claude Code uses for project."""
+    for name in ("settings.local.json", "settings.json"):
+        try:
+            with open(os.path.join(project, ".claude", name)) as f:
+                settings = json.load(f)
+        except (OSError, ValueError):
+            continue
+        value = settings.get("autoMemoryDirectory") if isinstance(settings, dict) else None
+        if isinstance(value, str) and value:
+            return os.path.expanduser(value)
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    return os.path.join(base, "projects", re.sub(r"[^A-Za-z0-9]", "-", project), "memory")
+
+
+def build_config(config_dir, project):
+    """Writes config_dir/opencode.json and returns its path."""
+    out = os.path.join(config_dir, "opencode.json")
+    config = {}
+    for path in sorted(glob.glob(os.path.join(config_dir, "*.json"))):
+        if path == out:
+            continue
+        try:
+            with open(path) as f:
+                fragment = json.load(f)
+        except (OSError, ValueError) as e:
+            die(f"cannot read the config fragment {path}: {e}")
+        if not isinstance(fragment, dict):
+            die(f"the config fragment {path} is not a JSON object")
+        deep_merge(config, fragment)
+        say(f"config fragment {os.path.basename(path)}")
+    instructions = list(config.get("instructions", []))
+    memory_index = os.path.join(memory_dir(project), "MEMORY.md")
+    if os.path.isfile(memory_index):
+        instructions.append(memory_index)
+        say(f"memory index {memory_index}")
+    else:
+        say(f"no memory index at {memory_index}")
+    startup = os.environ.get("AGENT_STARTUP_PROMPT_DIR")
+    if startup:
+        instructions.append(os.path.join(startup, "*.md"))
+    if instructions:
+        config["instructions"] = instructions
+    tmp = out + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(config, f, indent=2)
+    os.replace(tmp, out)
+    return out
+
+
+def loaded_config_paths(env):
+    """Returns the config file paths that `opencode debug config
+    --standalone` lists with env, or None when the command fails."""
+    try:
+        out = subprocess.run(["opencode", "debug", "config", "--standalone"], env=env,
+                             stdin=subprocess.DEVNULL, capture_output=True,
+                             timeout=CHECK_TIMEOUT, check=True).stdout
+        sources = json.loads(out)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not isinstance(sources, list):
+        return None
+    return [s.get("path") for s in sources if isinstance(s, dict)]
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] != "--":
+        die(f"unknown setting {args[0]}")
+    if len(args) < 2:
+        die("usage: opencode-config -- <command> [args...]")
+    argv = args[1:]
+    config_dir = os.environ.get("AGENT_OPENCODE_CONFIG_DIR")
+    if not config_dir:
+        die("AGENT_OPENCODE_CONFIG_DIR is unset; run it through agent with ui = openchamber")
+
+    config = build_config(config_dir, os.getcwd())
+    env = dict(os.environ, OPENCODE_CONFIG=config)
+    paths = loaded_config_paths(env)
+    if paths is None:
+        die("cannot read OpenCode's config sources (opencode debug config --standalone)")
+    if config not in paths:
+        die(f"OpenCode does not load {config} through OPENCODE_CONFIG; "
+            f"its config sources: {', '.join(p for p in paths if p) or 'none'}")
+    say(f"OPENCODE_CONFIG={config}")
+
+    try:
+        child = subprocess.Popen(argv, env=env)
+    except OSError as e:
+        die(f"cannot run {argv[0]}: {e}")
+
+    def forward(signum, _frame):
+        try:
+            child.send_signal(signum)
+        except ProcessLookupError:
+            pass
+
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, forward)
+    sys.exit(child.wait())
+
+
+if __name__ == "__main__":
+    main()

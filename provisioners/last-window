@@ -20,13 +20,23 @@
 # 10 seconds, the provisioner kills the tree as above, so a broken script
 # cannot leave the command running unwatched.
 #
+# The provisioner is a child subreaper (prctl(2), PR_SET_CHILD_SUBREAPER).
+# A process that detaches from the command's tree (double fork, setsid), as
+# OpenChamber's server does, gets the provisioner as its parent, so "the
+# tree" below means every descendant of the provisioner. When the command
+# exits by itself, the provisioner sends SIGTERM to the descendants that are
+# left and SIGKILL to those still alive after <term_timeout> seconds, then
+# exits.
+#
 # --kwin=no skips the KWin script, for tests: window reports then come only
 # from D-Bus callers.
 
+import ctypes
 import os
 import signal
 import sys
 import tempfile
+import time
 
 import dbus
 import dbus.mainloop.glib
@@ -37,6 +47,7 @@ from gi.repository import GLib, GLibUnix
 
 IFACE = "org.klod.Agent"
 FIRST_REPORT_TIMEOUT = 10
+PR_SET_CHILD_SUBREAPER = 36
 
 KWIN_SCRIPT = r"""
 const SVC = "@SVC@";
@@ -122,6 +133,39 @@ def tree(root):
     return found
 
 
+def set_child_subreaper():
+    """Makes this process a child subreaper (prctl(2), PR_SET_CHILD_SUBREAPER):
+    a descendant whose parent exits, for example a daemon that detaches with
+    a double fork and setsid, gets this process as its parent instead of
+    init, so it stays in descendants()."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        die(f"prctl(PR_SET_CHILD_SUBREAPER) failed: {os.strerror(ctypes.get_errno())}")
+
+
+def descendants():
+    """Pids of this process's descendants: the command's tree and the
+    processes that detached from it."""
+    me = os.getpid()
+    return tree(me) - {me}
+
+
+def reap(keep):
+    """Collects the exit status of this process's exited children other
+    than keep, so detached processes that end do not stay zombies."""
+    me = os.getpid()
+    for p in descendants():
+        if p == keep:
+            continue
+        try:
+            with open(f"/proc/{p}/stat") as f:
+                if int(f.read().rsplit(")", 1)[1].split()[1]) != me:
+                    continue
+            os.waitpid(p, os.WNOHANG)
+        except (OSError, IndexError, ValueError, ChildProcessError):
+            pass
+
+
 class Watchdog(dbus.service.Object):
     def __init__(self, bus, child, grace, term_timeout):
         super().__init__(bus, "/")
@@ -149,7 +193,7 @@ class Watchdog(dbus.service.Object):
         if self.killing:
             return
         reported = {int(p) for p in pids.split(",") if p.strip().isdigit()}
-        owners = reported & tree(self.child)
+        owners = reported & descendants()
         self.window_pids |= owners
         if owners:
             if not self.armed:
@@ -168,7 +212,7 @@ class Watchdog(dbus.service.Object):
     def kill(self):
         self.timer = None
         self.killing = True
-        pids = tree(self.child)
+        pids = descendants()
         # Without a known window owner (no report came), every process gets
         # SIGTERM.
         targets = (self.window_pids & pids) or pids
@@ -183,10 +227,14 @@ class Watchdog(dbus.service.Object):
         # processes taken at SIGTERM time are checked as well; the start time
         # tells a surviving process from a new one that reuses its pid.
         alive = {p for p, t in started.items() if t is not None and start_time(p) == t}
-        alive |= {p for p in tree(self.child) if start_time(p) is not None}
+        alive |= {p for p in descendants() if start_time(p) is not None}
+        reap(self.child)
+        alive = {p for p in alive if start_time(p) is not None}
         if alive:
             say(f"SIGKILL to {len(alive)} processes still alive")
             self.signal_all(alive, signal.SIGKILL)
+            time.sleep(0.2)
+            reap(self.child)
         self.hard_done = True
         if self.on_hard_done:
             self.on_hard_done()
@@ -228,6 +276,7 @@ def main():
                 os.unlink(script_file)
             die(f"cannot load the KWin script ({e}); command not started")
 
+    set_child_subreaper()
     # The child stays in this process group, so it keeps the terminal.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     pid = os.fork()
@@ -245,15 +294,24 @@ def main():
 
     def child_exited(_pid, wait_status):
         status["code"] = os.waitstatus_to_exitcode(wait_status)
+        left = {p for p in descendants() if start_time(p) is not None}
         # During a kill, the SIGKILL step still runs, for processes the
-        # command left behind.
+        # command left behind; they get SIGTERM now.
         if watchdog.killing and not watchdog.hard_done:
+            watchdog.signal_all(left, signal.SIGTERM)
             watchdog.on_hard_done = loop.quit
+        elif left and not watchdog.killing:
+            say(f"the command exited; SIGTERM to {len(left)} processes it left")
+            watchdog.killing = True
+            started = {p: start_time(p) for p in left}
+            watchdog.signal_all(left, signal.SIGTERM)
+            watchdog.on_hard_done = loop.quit
+            GLib.timeout_add(int(watchdog.term_timeout * 1000), watchdog.kill_hard, started)
         else:
             loop.quit()
 
     def terminated():
-        watchdog.signal_all(tree(pid), signal.SIGTERM)
+        watchdog.signal_all(descendants(), signal.SIGTERM)
         return True
 
     GLib.child_watch_add(GLib.PRIORITY_DEFAULT, pid, child_exited)

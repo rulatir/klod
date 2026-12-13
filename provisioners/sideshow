@@ -273,6 +273,16 @@ fi
 
 export SIDESHOW_URL="$URL" AGENT_SIDESHOW_URL="$URL"
 
+# OpenCode does not load the Claude Code plugin. Its server starts the
+# plugin's MCP server command itself, with SIDESHOW_URL from this run
+# (lib/opencode-fragment).
+if [[ "${AGENT_UI:-claude-desktop}" == openchamber ]]; then
+    "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../lib/opencode-fragment" sideshow sideshow \
+        '{"type":"local","command":["npx","-y","sideshow","mcp"],"environment":{"SIDESHOW_URL":"{env:AGENT_SIDESHOW_URL}"}}' \
+        && say "added the MCP server entry sideshow to this run's OpenCode config" \
+        || say "could not add the MCP server entry sideshow to this run's OpenCode config"
+fi
+
 status=0
 "$@" || status=$?
 exit "$status"
