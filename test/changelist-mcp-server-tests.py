@@ -92,7 +92,9 @@ class FakePhpStorm:
         return f"http://127.0.0.1:{self.port}/mcp"
 
     def project_of(self, path):
-        path = os.path.realpath(path)
+        # Like PhpStorm: the path is compared as given, symlinks unresolved,
+        # with the path each project was opened from.
+        path = os.path.normpath(path) if path else ""
         for p in self.open_projects:
             if path == p or path.startswith(p + os.sep):
                 return p
@@ -112,8 +114,10 @@ class FakePhpStorm:
     def tool(self, name, args):
         project = self.project_of(args.get("projectPath", ""))
         if project is None:
+            listing = json.dumps({"projects": [{"path": p} for p in self.open_projects]})
             return {"content": [{"type": "text", "text":
-                    f"`projectPath`=`{args.get('projectPath')}` doesn't correspond to any open project."}],
+                    f"`projectPath`=`{args.get('projectPath')}` doesn't correspond to any open project.\n"
+                    f" Currently open projects: {listing}"}],
                     "isError": True}
         sets = self.sets.setdefault(project, {"Changes": set()})
         if name == "get_changelists":
@@ -270,6 +274,46 @@ class ServerTests(unittest.TestCase):
         result = self.call({"files": ["src/new.js"], "changeListName": "c", "projectPath": "other"})
         self.assertTrue(result["isError"], result)
         self.assertEqual(self.phpstorm.calls, [])
+
+    def open_other_through_symlink(self):
+        """PhpStorm has <other> open under a symlink path only."""
+        link = os.path.join(self.tmp.name, "link-to-other")
+        os.symlink(self.other, link)
+        self.phpstorm.open_projects = [self.agent_project, link]
+        self.phpstorm.refresh(link)
+        return link
+
+    def test_project_opened_through_symlink_asked_for_by_symlink(self):
+        link = self.open_other_through_symlink()
+        result = self.call({"files": ["src/new.js"], "changeListName": "c", "projectPath": link})
+        self.assertFalse(result["isError"], result)
+        self.assertTrue(tracked(self.other, "src/new.js"))
+        self.assertEqual(self.moves()[0]["projectPath"], link)
+        self.assertEqual(self.phpstorm.changeset_of(link, "src/new.js"), "c")
+
+    def test_project_opened_through_symlink_asked_for_by_real_path(self):
+        link = self.open_other_through_symlink()
+        result = self.call({"files": ["src/new.js"], "changeListName": "c", "projectPath": self.other})
+        self.assertFalse(result["isError"], result)
+        self.assertEqual(self.moves()[0]["projectPath"], link)
+        self.assertEqual(self.phpstorm.changeset_of(link, "src/new.js"), "c")
+
+    def test_project_opened_by_real_path_asked_for_by_symlink(self):
+        link = os.path.join(self.tmp.name, "link-to-other")
+        os.symlink(self.other, link)
+        result = self.call({"files": ["src/new.js"], "changeListName": "c", "projectPath": link})
+        self.assertFalse(result["isError"], result)
+        self.assertEqual(self.moves()[0]["projectPath"], self.other)
+        self.assertEqual(self.phpstorm.changeset_of(self.other, "src/new.js"), "c")
+
+    def test_symlink_to_a_closed_project_is_refused(self):
+        link = os.path.join(self.tmp.name, "link-to-closed")
+        os.symlink(self.closed, link)
+        result = self.call({"files": ["src/new.js"], "changeListName": "c", "projectPath": link})
+        self.assertTrue(result["isError"], result)
+        self.assertIn("not open in PhpStorm", result["content"][0]["text"])
+        self.assertFalse(tracked(self.closed, "src/new.js"))
+        self.assertEqual(self.moves(), [])
 
     def test_tool_schema_offers_project_path(self):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()

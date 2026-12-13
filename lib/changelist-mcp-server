@@ -15,9 +15,13 @@ move_to_changelist(files, changeListName, createIfMissing?, comment?,
 projectPath?) is a request to put the changes of <files> into a PhpStorm
 changelist of a project. The project is projectPath, an absolute path of a
 project open in PhpStorm, or <project> when projectPath is absent. Before
-it touches a projectPath, the server asks PhpStorm (get_changelists with
-that projectPath) and refuses the request when PhpStorm has no open project
-there. So the only prerequisite for a project is that PhpStorm has it open.
+it touches the project, the server asks PhpStorm (get_changelists) whether
+it has the project open, first under the path as given, then with symbolic
+links resolved, then under an open project that PhpStorm's refusal lists
+and whose resolved path is the same directory, because PhpStorm knows a
+project only by the path it opened it from. Every later PhpStorm call uses the form PhpStorm accepted. The
+request is refused when PhpStorm accepts neither. So the only prerequisite
+for a project is that PhpStorm has it open.
 
 While it handles the request, and at no other time, the server puts the new
 files among <files> under version control (git add), so that PhpStorm can
@@ -203,6 +207,54 @@ def wait_until_seen(phpstorm, project, paths, timeout):
         time.sleep(0.25)
 
 
+def phpstorm_project_path(phpstorm, path):
+    """The form of <path> under which PhpStorm has the project open. PhpStorm
+    compares projectPath with the path it opened the project from and does
+    not resolve symbolic links, so a project opened through a symlink is
+    known only by the symlink path, and one opened by its real path only by
+    that. Tries <path> as given, then with symlinks resolved, then an open
+    project listed in PhpStorm's refusal whose resolved path contains
+    <path>; returns
+    (path PhpStorm accepts, None) or (None, PhpStorm's last error text).
+    Raises PHPSTORM_ERRORS when PhpStorm cannot be asked."""
+    real = os.path.realpath(path)
+    candidates = [os.path.normpath(path)]
+    if real not in candidates:
+        candidates.append(real)
+    text, tried = "", set()
+    while candidates:
+        candidate = candidates.pop(0)
+        if candidate in tried:
+            continue
+        tried.add(candidate)
+        probe = phpstorm.call("get_changelists", {"projectPath": candidate})
+        if not probe.get("isError"):
+            return candidate, None
+        text = " ".join(c.get("text", "") for c in probe.get("content", []))
+        # PhpStorm's refusal lists its open projects. One whose resolved path
+        # contains <path> is the same directory under the name PhpStorm uses
+        # (the case of a project opened through a symlink and asked for by
+        # its real path).
+        for open_path in open_projects_in(text):
+            open_real = os.path.realpath(open_path)
+            if real == open_real or real.startswith(open_real + os.sep):
+                candidates.append(os.path.normpath(open_path + real[len(open_real):]))
+    return None, text
+
+
+def open_projects_in(text):
+    """Paths of the open projects that PhpStorm lists in a refusal
+    ("Currently open projects: {"projects":[{"path": ...}, ...]}")."""
+    marker = "Currently open projects:"
+    if marker not in text:
+        return []
+    try:
+        data, _ = json.JSONDecoder().raw_decode(text.split(marker, 1)[1].strip())
+    except ValueError:
+        return []
+    return [p["path"] for p in data.get("projects", []) if isinstance(p, dict) and isinstance(p.get("path"), str)]
+
+
 def move_to_changelist(project, phpstorm, args, refresh_timeout):
     files = args.get("files")
     name = args.get("changeListName")
@@ -219,18 +271,21 @@ def move_to_changelist(project, phpstorm, args, refresh_timeout):
     if requested is not None:
         if not isinstance(requested, str) or not os.path.isabs(requested):
             return tool_error("projectPath must be an absolute path")
-        project = os.path.realpath(requested)
-        if not os.path.isdir(project):
-            return tool_error(f"projectPath {project} is not a directory")
-        # PhpStorm answers get_changelists for a path inside an open project
-        # and returns an error for any other path.
-        try:
-            probe = phpstorm.call("get_changelists", {"projectPath": project})
-        except (urllib.error.URLError, OSError, RuntimeError, ValueError) as e:
-            return tool_error(f"cannot ask PhpStorm whether {project} is open: {e}")
-        if probe.get("isError"):
-            text = " ".join(c.get("text", "") for c in probe.get("content", []))
-            return tool_error(f"projectPath {project} is not open in PhpStorm: {text}")
+        if not os.path.isdir(requested):
+            return tool_error(f"projectPath {requested} is not a directory")
+        project = requested
+    # PhpStorm answers get_changelists for a path inside an open project
+    # and returns an error for any other path. Every PhpStorm call below uses
+    # the form of the path PhpStorm accepted; Git and file operations resolve
+    # symlinks themselves.
+    given = project
+    try:
+        project, text = phpstorm_project_path(phpstorm, given)
+    except PHPSTORM_ERRORS as e:
+        return tool_error(f"cannot ask PhpStorm whether {given} is open: {e}")
+    if project is None:
+        return tool_error(f"projectPath {given} is not open in PhpStorm, "
+                          f"as given or with symlinks resolved: {text}")
 
     added, skipped = add_new_files(project, files)
     log(f"changelist {name!r}: added {added}, left alone {skipped}")
@@ -358,7 +413,8 @@ def main():
         key = fh.readline().strip()
     if len(key) < 32:
         sys.exit("changelist-mcp-server: the API key is shorter than 32 characters")
-    project = os.path.realpath(a.project)
+    # Kept as given: PhpStorm may know the project only by a symlink path.
+    project = os.path.abspath(a.project)
     server = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(key, project, PhpStorm(a.phpstorm_url), a.refresh_timeout))
     threading.Thread(target=watch_parent, args=(a.parent_pid, server), daemon=True).start()
     log(f"serving http://127.0.0.1:{a.port}/mcp for {project}; PhpStorm at {a.phpstorm_url}")
