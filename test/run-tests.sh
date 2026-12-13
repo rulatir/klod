@@ -20,6 +20,14 @@ set -u
 
 KLOD="${KLOD:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/klod}"
 
+# Every run is appended to scrap/run-tests.log next to klod (gitignored), and
+# still goes to the terminal. A failure stays readable after the terminal
+# output is gone.
+LOG="$(dirname "$KLOD")/scrap/run-tests.log"
+mkdir -p -- "${LOG%/*}" || { echo "FATAL: cannot create ${LOG%/*}" >&2; exit 2; }
+exec > >(tee -a -- "$LOG") 2>&1
+echo "=== run-tests $(date '+%Y-%m-%d %H:%M:%S%z') ==="
+
 if [[ ! -x "$KLOD" ]]; then
   echo "FATAL: klod not found or not executable at: $KLOD" >&2
   exit 2
@@ -553,50 +561,164 @@ out=$("$KLOD" --git-read-only --run "$D" -- true 2>&1); rc=$?
   || nope "--git-read-only stops when the project is not in a Git repository" "exit $rc: $out"
 echo
 
-# --exec-grant gives one executable inside klod's directory the rights named
-# in grants/. test/grant-probe runs git add on the new file and reads .env.
-echo "--exec-grant:"
-PROBE_GRANT=(--exec-grant test/grant-probe=git-write)
-D=$(git_fixture)
-out=$("$KLOD" --git-read-only "${PROBE_GRANT[@]}" --run "$D" -- "${KLOD%/*}/test/grant-probe" new 2>/dev/null)
-[[ "$out" == "add=0 "* && "$(git -C "$D" status --short -- new)" == "A  new" ]] \
-  && ok "--git-read-only --exec-grant <exe>=git-write: the executable adds a file" \
-  || nope "--git-read-only --exec-grant <exe>=git-write: the executable adds a file" "$out"
-[[ "$out" == *" env=0" ]] \
-  && nope "--exec-grant git-write: a listed file stays blocked for the executable" "$out" \
-  || ok "--exec-grant git-write: a listed file stays blocked for the executable"
+# --exec-layer stacks a layer profile onto the sandbox profile: the exec rule
+# is "ix -> &<layer>", so access is the intersection of both profiles. The
+# profile text shows each rule group's deny rules, so a block shows its set.
+echo "--exec-layer:"
+KLOD_DIR="${KLOD%/*}"
+
+# root_block <profile text>: prints the sandbox profile's lines, up to its
+# closing brace. Stacked profiles come after it.
+root_block() {
+  awk '/^profile / { on = 1 } on { print } on && /^}$/ { exit }' <<< "$1"
+}
+
+# layer_block <profile text> <layer name>: prints a stacked profile's lines.
+layer_block() {
+  awk -v name="$2" '
+    $0 ~ "^profile " name " flags=" { on = 1 }
+    on { print }
+    on && /^}$/ { exit }
+  ' <<< "$1"
+}
+
+# layer_name <profile text>: prints the name of the first stacked profile.
+layer_name() {
+  sed -n 's/^  ".*" ix -> &\([^,]*\),$/\1/p' <<< "$1" | head -n 1
+}
 
 D=$(git_fixture)
-out=$("$KLOD" --git-read-only "${PROBE_GRANT[@]}" --run "$D" -- bash -c 'git add new >/dev/null 2>&1; echo "add=$?"' 2>/dev/null)
-[[ "$out" == add=* && "$out" != add=0 ]] \
-  && ok "--exec-grant: the rest of the sandbox still cannot change the repository" \
-  || nope "--exec-grant: the rest of the sandbox still cannot change the repository" "$out"
+prof=$("$KLOD" --exec-layer /usr/bin/bash --print-profile "$D" 2>&1)
+root=$(root_block "$prof")
+lname=$(layer_name "$prof")
+layer=$(layer_block "$prof" "$lname")
+[[ "$root" == *'.env{,/,/**}" rwlkmx,'* && "$root" != *'.git{,/,/**}" wl,'* \
+   && "$layer" == *'.env{,/,/**}" rwlkmx,'* && "$layer" == *'.git{,/,/**}" wl,'* \
+   && "$prof" == *"ix -> &$lname,"* ]] \
+  && ok "a bare layer stacks every group; the sandbox profile applies only deny-list" \
+  || nope "a bare layer stacks every group; the sandbox profile applies only deny-list" "$prof"
 
-out=$("$KLOD" --git-read-only --run "$D" -- "${KLOD%/*}/test/grant-probe" new 2>/dev/null)
-[[ "$out" == add=* && "$out" != add=0* ]] \
-  && ok "without --exec-grant the same executable cannot change the repository" \
-  || nope "without --exec-grant the same executable cannot change the repository" "$out"
-
-if out=$("$KLOD" --git-read-only "${PROBE_GRANT[@]}" --print-profile "$D" 2>&1 | apparmor_parser -Q -K -T --features-file /etc/apparmor.d/abi/4.0 -S 2>&1 >/dev/null); then
-  ok "profile with a child profile compiles"
+prof=$("$KLOD" --exec-layer /usr/bin/bash=git-read-only --print-profile "$D" 2>&1)
+root_name=$(sed -n 's/^profile \(.*\) flags=(attach_disconnected.*/\1/p' <<< "$prof" | head -n 1)
+lname=$(layer_name "$prof")
+layer=$(layer_block "$prof" "$lname")
+[[ "$layer" == *'.git{,/,/**}" wl,'* && "$layer" != *'.env{,/,/**}" rwlkmx,'* ]] \
+  && ok "=git-read-only adds one group to the layer" \
+  || nope "=git-read-only adds one group to the layer" "$prof"
+if grep -q 'change_profile' <<< "$layer" || grep -qF "ptrace peer=$root_name," <<< "$layer"; then
+  nope "a layer profile has neither change_profile nor ptrace access to the sandbox profile" "$layer"
 else
-  nope "profile with a child profile compiles" "$out"
+  ok "a layer profile has neither change_profile nor ptrace access to the sandbox profile"
 fi
 
-for bad in "/bin/true=git-write|must be a path relative" \
-           "test/grant-probe=no-such-right|no right no-such-right" \
-           "../klod-outside=git-write|does not exist" \
-           "README.md=git-write|not an executable regular file"; do
+D=$(git_fixture)
+mkdir -p "$D/.gh"
+printf 'GH_MARKER\n' > "$D/.gh/config.yml"
+printf 'agent-only: .gh\n' >> "$D/.agentsdeny"
+prof=$("$KLOD" --exec-layer /usr/bin/bash --print-profile "$D" 2>&1)
+root=$(root_block "$prof")
+lname=$(layer_name "$prof")
+layer=$(layer_block "$prof" "$lname")
+[[ "$root" != *'.gh{,/,/**}'* && "$layer" == *'.gh{,/,/**}'* ]] \
+  && ok "an agent-only entry is denied in the layer, not in the sandbox profile" \
+  || nope "an agent-only entry is denied in the layer, not in the sandbox profile" "$prof"
+
+prof=$("$KLOD" --print-profile "$D" 2>&1)
+[[ "$prof" != *'.gh{,/,/**}'* ]] \
+  && ok "without a layer an agent-only entry is not denied" \
+  || nope "without a layer an agent-only entry is not denied" "$prof"
+
+prof=$("$KLOD" --exec-layer /usr/bin/bash=deny-list --print-profile "$D" 2>&1)
+lname=$(layer_name "$prof")
+layer=$(layer_block "$prof" "$lname")
+[[ "$layer" != *'.gh{,/,/**}'* && "$layer" == *'.env{,/,/**}" rwlkmx,'* ]] \
+  && ok "a layer that names deny-list does not apply agent-only" \
+  || nope "a layer that names deny-list does not apply agent-only" "$prof"
+
+E=$(new_fixture)
+printf 'agent-only:\n' > "$E/.agentsdeny"
+out=$("$KLOD" --print-profile "$E" 2>&1); rc=$?
+[[ $rc == 1 && "$out" == *"agent-only: needs a path"* ]] \
+  && ok "agent-only without a path stops" \
+  || nope "agent-only without a path stops" "exit $rc: $out"
+
+prof=$("$KLOD" --exec-layer klod --print-profile "$D" 2>&1)
+[[ "$prof" == *"\"$KLOD_DIR/klod\" ix -> &"* ]] \
+  && ok "a relative executable resolves against klod's directory" \
+  || nope "a relative executable resolves against klod's directory" "$prof"
+
+if out=$("$KLOD" --exec-layer /usr/bin/bash --exec-layer /usr/bin/perl=git-read-only \
+           --print-profile "$D" 2>&1 \
+         | apparmor_parser -Q -K -T --features-file /etc/apparmor.d/abi/4.0 -S 2>&1 >/dev/null); then
+  ok "profile with two stacked layers compiles"
+else
+  nope "profile with two stacked layers compiles" "$out"
+fi
+
+for bad in "/nonexistent/klod-exe-$$|does not exist" \
+           "README.md|not an executable regular file" \
+           "/usr/bin/bash=no-such-group|unknown rule group" \
+           "/usr/bin/bash=|group list after = is empty" \
+           "/usr/bin/bash=-deny-list|cannot remove"; do
   arg="${bad%%|*}"; want="${bad#*|}"
-  out=$("$KLOD" --exec-grant "$arg" --print-profile "$D" 2>&1); rc=$?
+  out=$("$KLOD" --exec-layer "$arg" --print-profile "$D" 2>&1); rc=$?
   [[ $rc == 1 && "$out" == *"$want"* ]] \
-    && ok "--exec-grant $arg stops" \
-    || nope "--exec-grant $arg stops" "exit $rc: $out"
+    && ok "--exec-layer $arg stops" \
+    || nope "--exec-layer $arg stops" "exit $rc: $out"
 done
-out=$("$KLOD" "${PROBE_GRANT[@]}" --exec-grant ./test/grant-probe=git-write --print-profile "$D" 2>&1); rc=$?
+out=$("$KLOD" --exec-layer /usr/bin/bash --exec-layer /usr/bin/bash --print-profile "$D" 2>&1); rc=$?
 [[ $rc == 1 && "$out" == *"bound twice"* ]] \
-  && ok "--exec-grant: an executable bound twice stops" \
-  || nope "--exec-grant: an executable bound twice stops" "exit $rc: $out"
+  && ok "--exec-layer: an executable bound twice stops" \
+  || nope "--exec-layer: an executable bound twice stops" "exit $rc: $out"
+D=$(new_fixture)
+out=$("$KLOD" --exec-layer /usr/bin/bash=git-read-only --print-profile "$D" 2>&1); rc=$?
+[[ $rc == 1 && "$out" == *"not in a Git repository"* ]] \
+  && ok "a layer that applies git-read-only stops outside a Git repository" \
+  || nope "a layer that applies git-read-only stops outside a Git repository" "exit $rc: $out"
+
+# Runtime: the process outside the layer keeps write access to .git and read
+# access to an agent-only path; the layered bash has neither. The outer
+# process must not be /usr/bin/bash (it would transition at startup); perl
+# starts the layered bash as a child.
+if ! command -v perl >/dev/null 2>&1; then
+  nope "exec-layer runtime test can run" "perl is not installed"
+else
+  D=$(git_fixture)
+  mkdir -p "$D/.gh"
+  printf 'GH_MARKER\n' > "$D/.gh/config.yml"
+  printf 'agent-only: .gh\n' >> "$D/.agentsdeny"
+  out=$("$KLOD" --exec-layer /usr/bin/bash --run "$D" -- perl -e '
+    open(my $f, ">", ".git/outer-write") or die "outer git: $!";
+    close $f;
+    open(my $g, "<", ".gh/config.yml") or die "outer gh: $!";
+    my $gh = <$g>; close $g; chomp $gh;
+    print "outer-gh=$gh ";
+    system("/usr/bin/bash", "-c", "cat .gh/config.yml 2>/dev/null | grep -q GH_MARKER; echo inner-gh=\$?; touch .git/inner-write 2>/dev/null; echo inner-git=\$?");
+  ' 2>&1)
+  [[ "$out" == *"outer-gh=GH_MARKER"* && "$out" == *"inner-gh="[1-9]* && "$out" == *"inner-git="[1-9]* \
+     && -e "$D/.git/outer-write" && ! -e "$D/.git/inner-write" ]] \
+    && ok "outside the layer .git is writable and .gh readable, the layered bash has neither" \
+    || nope "outside the layer .git is writable and .gh readable, the layered bash has neither" "$out"
+fi
+
+# The unload loop takes the pid before "//" and removes children before
+# their parent, so the next run unloads an exited sandbox's profile and its
+# children.
+D=$(git_fixture)
+prefix="klod_${D##*/}_"; prefix="${prefix//[^A-Za-z0-9_-]/_}"
+"$KLOD" --exec-layer /usr/bin/bash --run "$D" -- true >/dev/null 2>&1
+before=$(sudo sed -n 's/^\([^ ]*\) (.*/\1/p' /sys/kernel/security/apparmor/profiles | grep -F -- "$prefix" | sort)
+"$KLOD" --run "$D" -- true >/dev/null 2>&1
+after=$(sudo sed -n 's/^\([^ ]*\) (.*/\1/p' /sys/kernel/security/apparmor/profiles | grep -F -- "$prefix" | sort)
+left=$(comm -12 <(printf '%s\n' "$before") <(printf '%s\n' "$after") | sed '/^$/d')
+if [[ -z "$before" ]]; then
+  nope "the next run unloads the exited sandbox's profile and its children" \
+    "no profile $prefix* is loaded after the first run"
+elif [[ -n "$left" ]]; then
+  nope "the next run unloads the exited sandbox's profile and its children" "still loaded: $left"
+else
+  ok "the next run unloads the exited sandbox's profile and its children"
+fi
 echo
 
 # --deny <path> denies a path that .agentsdeny does not list.
@@ -616,6 +738,9 @@ out=$("$KLOD" --deny "$X/secrets" --run "$D" -- bash -c "cat '$X/secrets/token';
 out=$("$KLOD" --deny 2>&1); rc=$?
 [[ $rc == 2 && "$out" == *"--deny needs a path"* ]] \
   && ok "--deny without a path stops" || nope "--deny without a path stops" "exit $rc: $out"
+out=$("$KLOD" --exec-grant test/x=git-write 2>&1); rc=$?
+[[ $rc == 2 && "$out" == *"unknown option --exec-grant"* ]] \
+  && ok "a removed option stops as unknown" || nope "a removed option stops as unknown" "exit $rc: $out"
 echo
 
 # ptrace: a process inside has ptrace access only to processes of the same
@@ -641,7 +766,7 @@ out=$("$KLOD" --run "$D" -- bash -c "tr '\\0' ' ' < /proc/$outside/cmdline" 2>/d
   && ok "inside, the argument list of a process outside is readable (documented)" \
   || nope "inside, the argument list of a process outside is readable (documented)" "$out"
 kill "$outside" 2>/dev/null
-out=$("$KLOD" --run "$D" -- bash -c 'KLOD_TEST_ENV=INSIDE_ENV_MARKER_5512 sleep 20 & tr "\0" "\n" < /proc/$!/environ; kill $!' 2>&1)
+out=$("$KLOD" --run "$D" -- bash -c 'KLOD_TEST_ENV=INSIDE_ENV_MARKER_5512 sleep 20 & sleep 0.5; tr "\0" "\n" < /proc/$!/environ; kill $!' 2>&1)
 [[ "$out" == *INSIDE_ENV_MARKER_5512* ]] \
   && ok "inside, the environment of another process of the same sandbox is readable" \
   || nope "inside, the environment of another process of the same sandbox is readable" "$out"

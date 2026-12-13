@@ -1,11 +1,20 @@
 #!/bin/bash
-# agent [args...]
+# agent [<profile>] [-- <args>...]     (.agentrc with sections)
+# agent [<args>...]                    (.agentrc without sections)
 #
 # Starts the agent UI configured in ./.agentrc. agent runs the provisioners
 # that .agentrc lists, in order, then klod --run (unless klod = no), then the
-# command with [args...] appended. Each provisioner starts the next step as a
+# command with <args> appended. Each provisioner starts the next step as a
 # child and cleans up after it exits. Format and provisioner protocol:
 # notes/agent-plan.md.
+#
+# Profiles: [<name>] or [<name> : <parent>] starts a profile; a key set in
+# a profile replaces the inherited value. [agent] holds default = <profile>,
+# the profile that runs when no <profile> is given. "provision: <spec>"
+# lines edit the inherited provisioner list; words starting with $ are
+# slots, positions that do not appear in the chain. agent exports the
+# profile's ui (default claude-desktop) as AGENT_UI and the profile name as
+# AGENT_RC_PROFILE. Notes: "Profiles in .agentrc" in notes/agent-plan.md.
 #
 # Without ./.agentrc, agent starts claude-desktop for the directory where
 # the user ran claude before: command = claude-desktop --profile <profile>,
@@ -18,19 +27,21 @@
 #
 # git = read in .agentrc: no process started by the command changes the Git
 # repository of the current directory (commits, index, branches, config);
-# reading it works. agent passes --git-read-only to klod. Default: git =
-# write. git = read needs klod = yes.
+# reading it works. agent passes --git-read-only to klod, or, when
+# restrict-exec is set, the layer of each named executable instead: the
+# rest of the sandbox then keeps write access to the repository. Default:
+# git = write. git = read needs klod = yes.
 #
-# exec-grant = <exe> <right>... in .agentrc: <exe>, a path relative to
-# agent's directory, runs with the listed rights from grants/ (klod
-# --exec-grant). The key may appear more than once, one executable per
-# line. exec-grant needs klod = yes.
+# restrict-exec = <path> in .agentrc: <path>, an absolute path, runs with
+# every rule group (klod --exec-layer), so the executable and every process
+# it starts stays fully restricted. The key may appear more than once, one
+# executable per line. restrict-exec needs klod = yes.
 #
 # With klod = yes, agent stops unless .agentsdeny lists .agentrc and
 # .agentsdeny: a process inside the sandbox that can write either file can
 # turn the sandbox off for the next run.
 #
-# agent exports AGENT_PROFILE (the profile name: .agentrc's profile, default
+# agent exports AGENT_PROFILE (the state name: .agentrc's state, default
 # the current directory's name) and AGENT_PROFILE_DIR
 # ($XDG_CONFIG_HOME/claude-agent/profiles/<profile>, created by agent).
 #
@@ -102,30 +113,218 @@ COMMAND=()
 USE_KLOD=yes
 USE_DOCKER=yes
 USE_GIT=write
+UI=claude-desktop
 PROFILE="${PWD##*/}"
 PROFILE="${PROFILE//[^A-Za-z0-9_-]/_}"
 PROVISION=()
 SETTING_PROV=()
 SETTING_ARG=()
 ENV_SET=()
-EXEC_GRANTS=()
-declare -A SEEN
+RESTRICT_EXEC=()
 
+# Pass 1: read .agentrc into lines. Each line keeps its number, its section
+# ("" before the first header), its kind (set: "key = value"; edit:
+# "provision: <spec>") and its key and value. Notes: notes/agent-plan.md,
+# "Profiles in .agentrc".
+NAME_RE='^[A-Za-z0-9_-]+$'
+L_NO=() L_SEC=() L_KIND=() L_KEY=() L_VAL=()
+SECTIONS=()
+declare -A SEC_PARENT SEC_LINE
+HAS_SECTIONS=no
+section=""
 lineno=0
 while IFS= read -r line || [[ -n "$line" ]]; do
   lineno=$((lineno + 1))
   line="${line#"${line%%[![:space:]]*}"}"
   line="${line%"${line##*[![:space:]]}"}"
   [[ -z "$line" || "$line" == '#'* ]] && continue
-  [[ "$line" =~ ^([A-Za-z0-9_.-]+)[[:space:]]*=[[:space:]]*(.*)$ ]] \
-    || die ".agentrc:$lineno: expected 'key = value'"
-  key="${BASH_REMATCH[1]}"
-  value="${BASH_REMATCH[2]}"
-  if [[ "$key" != exec-grant ]]; then
-    [[ -z "${SEEN[$key]}" ]] || die ".agentrc:$lineno: $key is set twice"
-    SEEN[$key]=1
+  if [[ "$line" =~ ^\[[[:space:]]*([^]:[:space:]]+)[[:space:]]*(:[[:space:]]*([^][:space:]]+)[[:space:]]*)?\]$ ]]; then
+    section="${BASH_REMATCH[1]}"
+    parent="${BASH_REMATCH[3]}"
+    [[ "$section" =~ $NAME_RE ]] || die ".agentrc:$lineno: section name must match [A-Za-z0-9_-]+"
+    [[ -z "$parent" || "$parent" =~ $NAME_RE ]] || die ".agentrc:$lineno: parent name must match [A-Za-z0-9_-]+"
+    [[ -z "${SEC_LINE[$section]}" ]] || die ".agentrc:$lineno: section [$section] appears twice"
+    [[ "$section" != agent || -z "$parent" ]] || die ".agentrc:$lineno: [agent] cannot extend a profile"
+    if [[ "$HAS_SECTIONS" == no && ${#L_NO[@]} -gt 0 ]]; then
+      die ".agentrc:${L_NO[0]}: a key outside any section; with sections every key goes under a header"
+    fi
+    HAS_SECTIONS=yes
+    SEC_LINE[$section]=$lineno
+    SEC_PARENT[$section]="$parent"
+    SECTIONS+=("$section")
+    continue
   fi
+  if [[ "$line" =~ ^provision:[[:space:]]*(.*)$ ]]; then
+    L_KIND+=(edit) L_KEY+=(provision) L_VAL+=("${BASH_REMATCH[1]}")
+  elif [[ "$line" =~ ^([A-Za-z0-9_.-]+)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+    L_KIND+=(set) L_KEY+=("${BASH_REMATCH[1]}") L_VAL+=("${BASH_REMATCH[2]}")
+  else
+    die ".agentrc:$lineno: expected 'key = value'"
+  fi
+  L_NO+=("$lineno") L_SEC+=("$section")
+done < <([[ "$HAVE_RC" == yes ]] && cat "$RC")
 
+# Pass 2: select the profile and its ancestors. A file without sections is
+# one profile, and its command line arguments all go to the command.
+RC_PROFILE=""
+DEFAULT_PROFILE=""
+if [[ "$HAS_SECTIONS" == yes ]]; then
+  for i in "${!L_NO[@]}"; do
+    [[ "${L_SEC[$i]}" == agent ]] || continue
+    [[ "${L_KIND[$i]}" == set && "${L_KEY[$i]}" == default ]] \
+      || die ".agentrc:${L_NO[$i]}: [agent] takes only 'default = <profile>'"
+    [[ -z "$DEFAULT_PROFILE" ]] || die ".agentrc:${L_NO[$i]}: default is set twice"
+    DEFAULT_PROFILE="${L_VAL[$i]}"
+  done
+  profiles=()
+  for s in "${SECTIONS[@]}"; do [[ "$s" == agent ]] || profiles+=("$s"); done
+  if [[ $# -gt 0 && "$1" != "--" ]]; then
+    RC_PROFILE="$1"
+    shift
+  fi
+  if [[ $# -gt 0 ]]; then
+    [[ "$1" == "--" ]] || die "usage: agent [<profile>] [-- <args>...]"
+    shift
+  fi
+  if [[ -z "$RC_PROFILE" ]]; then
+    [[ -n "$DEFAULT_PROFILE" ]] \
+      || die "no profile given and .agentrc's [agent] names no default; profiles: ${profiles[*]}"
+    RC_PROFILE="$DEFAULT_PROFILE"
+  fi
+  [[ "$RC_PROFILE" != agent && -n "${SEC_LINE[$RC_PROFILE]}" ]] \
+    || die "no profile $RC_PROFILE in .agentrc; profiles: ${profiles[*]}"
+  CHAIN_SECS=()
+  declare -A VISITED
+  s="$RC_PROFILE"
+  while [[ -n "$s" ]]; do
+    [[ -z "${VISITED[$s]}" ]] || die ".agentrc:${SEC_LINE[$s]}: profile $s extends itself through its parents"
+    VISITED[$s]=1
+    [[ "$s" != agent ]] || die ".agentrc: [agent] is not a profile and cannot be a parent"
+    CHAIN_SECS=("$s" "${CHAIN_SECS[@]}")
+    p="${SEC_PARENT[$s]}"
+    [[ -z "$p" || -n "${SEC_LINE[$p]}" ]] \
+      || die ".agentrc:${SEC_LINE[$s]}: profile $s extends $p, which does not exist"
+    s="$p"
+  done
+else
+  CHAIN_SECS=("")
+fi
+
+# Pass 3: merge the profile's lines, root first. A key that a section sets
+# replaces the inherited value; restrict-exec lines of one section replace
+# the inherited ones as a group; provision lines edit the inherited list.
+PL=()
+declare -A FINAL FINAL_LN
+KEYS=()
+RE_VALS=() RE_LNS=()
+
+# pl_index <name>: sets IDX to the position of <name> in PL, or -1.
+pl_index() {
+  local i
+  IDX=-1
+  for i in "${!PL[@]}"; do
+    if [[ "${PL[$i]}" == "$1" ]]; then IDX=$i; return 0; fi
+  done
+  return 0
+}
+# pl_remove <name>: removes <name> from PL when it is there.
+pl_remove() {
+  pl_index "$1"
+  (( IDX < 0 )) || PL=("${PL[@]:0:IDX}" "${PL[@]:IDX+1}")
+}
+# pl_insert <position> <name>
+pl_insert() {
+  PL=("${PL[@]:0:$1}" "$2" "${PL[@]:$1}")
+}
+# pl_word_kind <lineno> <word>: sets WK to item, slot or zero.
+pl_word_kind() {
+  if [[ "$2" == 0 ]]; then WK=zero
+  elif [[ "$2" =~ ^\$[A-Za-z0-9_-]+$ ]]; then WK=slot
+  elif [[ "$2" =~ $NAME_RE ]]; then WK=item
+  else die ".agentrc:$1: invalid provision word $2"
+  fi
+}
+# pl_edit <lineno> <spec>: one "provision:" line (notes/agent-plan.md,
+# "Editing provision").
+pl_edit() {
+  local ln="$1" spec="$2" a b ka kb ea eb
+  [[ -n "$spec" && "$spec" != *[[:space:]]* ]] || die ".agentrc:$ln: provision: takes one word"
+  if [[ "$spec" != *:* ]]; then
+    pl_word_kind "$ln" "$spec"
+    case "$WK" in
+      zero) die ".agentrc:$ln: 0 is an anchor, not an item" ;;
+      slot) pl_index "$spec"; (( IDX < 0 )) || die ".agentrc:$ln: slot $spec exists; slots do not move"
+            PL+=("$spec") ;;
+      item) pl_remove "$spec"; PL+=("$spec") ;;
+    esac
+    return
+  fi
+  a="${spec%%:*}"
+  b="${spec#*:}"
+  [[ -n "$a" && -n "$b" && "$b" != *:* ]] || die ".agentrc:$ln: expected <word>:<word>"
+  pl_word_kind "$ln" "$a"; ka="$WK"
+  pl_word_kind "$ln" "$b"; kb="$WK"
+  case "$ka:$kb" in
+    zero:item) pl_remove "$b"; pl_insert 0 "$b" ;;
+    zero:slot) pl_index "$b"; (( IDX < 0 )) || die ".agentrc:$ln: slot $b exists; slots do not move"
+               pl_insert 0 "$b" ;;
+    *:zero) die ".agentrc:$ln: 0 is the beginning of the list; write 0:$a" ;;
+    item:item) die ".agentrc:$ln: $a:$b names two items; one side must be a slot or 0" ;;
+    item:slot) pl_index "$b"; (( IDX >= 0 )) || die ".agentrc:$ln: no slot $b"
+               pl_remove "$a"; pl_index "$b"; pl_insert "$IDX" "$a" ;;
+    slot:item) pl_index "$a"; (( IDX >= 0 )) || die ".agentrc:$ln: no slot $a"
+               pl_remove "$b"; pl_index "$a"; pl_insert $((IDX + 1)) "$b" ;;
+    slot:slot)
+      pl_index "$a"; ea=$IDX
+      pl_index "$b"; eb=$IDX
+      if (( ea >= 0 && eb < 0 )); then pl_insert $((ea + 1)) "$b"
+      elif (( ea < 0 && eb >= 0 )); then pl_insert "$eb" "$a"
+      else die ".agentrc:$ln: in $a:$b exactly one slot must exist"
+      fi ;;
+  esac
+}
+
+for sec in "${CHAIN_SECS[@]}"; do
+  declare -A SEEN=()
+  sec_edited=no
+  sec_restrict=no
+  for i in "${!L_NO[@]}"; do
+    [[ "${L_SEC[$i]}" == "$sec" ]] || continue
+    ln="${L_NO[$i]}" key="${L_KEY[$i]}" value="${L_VAL[$i]}"
+    if [[ "${L_KIND[$i]}" == edit ]]; then
+      sec_edited=yes
+      pl_edit "$ln" "$value"
+      continue
+    fi
+    if [[ "$key" == restrict-exec ]]; then
+      if [[ "$sec_restrict" == no ]]; then RE_VALS=() RE_LNS=(); sec_restrict=yes; fi
+      RE_VALS+=("$value") RE_LNS+=("$ln")
+      continue
+    fi
+    [[ -z "${SEEN[$key]}" ]] || die ".agentrc:$ln: $key is set twice"
+    SEEN[$key]=1
+    if [[ "$key" == provision ]]; then
+      [[ "$sec_edited" == no ]] || die ".agentrc:$ln: provision = comes before the section's provision: lines"
+      PL=()
+      read -ra words <<< "$value"
+      for w in "${words[@]}"; do
+        pl_word_kind "$ln" "$w"
+        [[ "$WK" != zero ]] || die ".agentrc:$ln: 0 is an anchor, not an item"
+        pl_index "$w"; (( IDX < 0 )) || die ".agentrc:$ln: $w is listed twice"
+        PL+=("$w")
+      done
+      continue
+    fi
+    [[ -n "${FINAL_LN[$key]}" ]] || KEYS+=("$key")
+    FINAL[$key]="$value"
+    FINAL_LN[$key]="$ln"
+  done
+done
+
+# Pass 4: check and apply the merged keys.
+# apply_key <lineno> <key> <value>
+apply_key() {
+  local lineno="$1" key="$2" value="$3"
   case "$key" in
     command)
       read -ra words <<< "$value"
@@ -134,9 +333,16 @@ while IFS= read -r line || [[ -n "$line" ]]; do
         COMMAND+=("$EXPANDED")
       done
       ;;
-    profile)
-      [[ "$value" =~ ^[A-Za-z0-9_-]+$ ]] || die ".agentrc:$lineno: profile must match [A-Za-z0-9_-]+"
+    state|profile)
+      # profile is the name of state in a file without sections.
+      [[ "$key" == state || "$HAS_SECTIONS" == no ]] \
+        || die ".agentrc:$lineno: unknown key profile; the state directory's key is state"
+      [[ "$value" =~ $NAME_RE ]] || die ".agentrc:$lineno: $key must match [A-Za-z0-9_-]+"
       PROFILE="$value"
+      ;;
+    ui)
+      [[ "$value" =~ $NAME_RE ]] || die ".agentrc:$lineno: ui must match [A-Za-z0-9_-]+"
+      UI="$value"
       ;;
     klod)
       [[ "$value" == yes || "$value" == no ]] || die ".agentrc:$lineno: klod must be yes or no"
@@ -150,20 +356,9 @@ while IFS= read -r line || [[ -n "$line" ]]; do
       [[ "$value" == read || "$value" == write ]] || die ".agentrc:$lineno: git must be read or write"
       USE_GIT="$value"
       ;;
-    provision)
-      read -ra words <<< "$value"
-      for p in "${words[@]}"; do
-        [[ "$p" =~ ^[A-Za-z0-9_-]+$ ]] || die ".agentrc:$lineno: invalid provisioner name $p"
-        [[ -x "$PROVISIONERS_DIR/$p" ]] || die ".agentrc:$lineno: no provisioner $p in $PROVISIONERS_DIR"
-        PROVISION+=("$p")
-      done
-      ;;
-    exec-grant)
-      read -ra words <<< "$value"
-      (( ${#words[@]} >= 2 )) || die ".agentrc:$lineno: exec-grant needs <exe> <right>..."
-      [[ "${words[0]}" != /* && "${words[0]}" != *=* ]] \
-        || die ".agentrc:$lineno: exec-grant: the executable must be a path relative to $AGENT_HOME"
-      EXEC_GRANTS+=("${words[0]}=$(IFS=,; echo "${words[*]:1}")")
+    restrict-exec)
+      [[ "$value" == /* ]] || die ".agentrc:$lineno: restrict-exec needs an absolute path"
+      RESTRICT_EXEC+=("$value")
       ;;
     env.*)
       name="${key#env.}"
@@ -184,7 +379,20 @@ while IFS= read -r line || [[ -n "$line" ]]; do
       die ".agentrc:$lineno: unknown key $key"
       ;;
   esac
-done < <([[ "$HAVE_RC" == yes ]] && cat "$RC")
+}
+
+for key in "${KEYS[@]}"; do
+  apply_key "${FINAL_LN[$key]}" "$key" "${FINAL[$key]}"
+done
+for i in "${!RE_VALS[@]}"; do
+  apply_key "${RE_LNS[$i]}" restrict-exec "${RE_VALS[$i]}"
+done
+# Slots mark positions for provision: lines and are not provisioners.
+for p in "${PL[@]}"; do
+  [[ "$p" == \$* ]] && continue
+  [[ -x "$PROVISIONERS_DIR/$p" ]] || die ".agentrc: no provisioner $p in $PROVISIONERS_DIR"
+  PROVISION+=("$p")
+done
 
 if [[ "$HAVE_RC" == no ]]; then
   COMMAND=(claude-desktop --profile "$PROFILE")
@@ -196,7 +404,11 @@ if [[ "$HAVE_RC" == no ]]; then
   echo "agent: no .agentrc in $PWD; using the defaults" >&2
 fi
 
-(( ${#COMMAND[@]} > 0 )) || die ".agentrc has no command"
+if [[ -n "$RC_PROFILE" ]]; then
+  (( ${#COMMAND[@]} > 0 )) || die ".agentrc: profile $RC_PROFILE has no command"
+else
+  (( ${#COMMAND[@]} > 0 )) || die ".agentrc has no command"
+fi
 
 # docker = no is carried out by klod (klod --no-docker).
 [[ "$USE_DOCKER" == yes || "$USE_KLOD" == yes ]] \
@@ -206,9 +418,9 @@ fi
 [[ "$USE_GIT" == write || "$USE_KLOD" == yes ]] \
   || die ".agentrc: git = read needs klod = yes"
 
-# exec-grant is carried out by klod (klod --exec-grant).
-(( ${#EXEC_GRANTS[@]} == 0 )) || [[ "$USE_KLOD" == yes ]] \
-  || die ".agentrc: exec-grant needs klod = yes"
+# restrict-exec is carried out by klod (klod --exec-layer).
+(( ${#RESTRICT_EXEC[@]} == 0 )) || [[ "$USE_KLOD" == yes ]] \
+  || die ".agentrc: restrict-exec needs klod = yes"
 
 for prov in "${SETTING_PROV[@]}"; do
   [[ " ${PROVISION[*]} " == *" $prov "* ]] \
@@ -228,10 +440,11 @@ fi
 
 # Per-profile state for provisioners and the command: one directory per
 # profile under $XDG_CONFIG_HOME/claude-agent/profiles.
-[[ -n "$PROFILE" ]] || die "no profile name; set profile in .agentrc"
+[[ -n "$PROFILE" ]] || die "no state name; set state in .agentrc"
 AGENT_PROFILE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-agent/profiles/$PROFILE"
 mkdir -p -m 700 "$AGENT_PROFILE_DIR"
 export AGENT_PROFILE="$PROFILE" AGENT_PROFILE_DIR
+export AGENT_UI="$UI" AGENT_RC_PROFILE="$RC_PROFILE"
 
 # Tokens of this project's provisioners: one file per token in
 # $AGENT_PROFILE_DIR/secrets (lib/agent-secret). With klod = yes the
@@ -246,21 +459,37 @@ export AGENT_SECRETS_DIR AGENT_LIB_DIR="$AGENT_HOME/lib"
 # one text for the session. agent replaces itself with the chain, which keeps
 # agent's PID, so a directory named after a PID that no longer runs is from
 # an ended run and is deleted here.
-export AGENT_PROVISION="${PROVISION[*]}"
-if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
-  startup_base="$XDG_RUNTIME_DIR/agent-startup-prompt"
-  mkdir -p -m 700 "$startup_base"
-  for d in "$startup_base"/*/; do
+#
+# run_dir <base name>: writes to RUN_DIR a new empty directory
+# $XDG_RUNTIME_DIR/<base name>/<agent's PID>, after it deletes the
+# directories there whose PID no longer runs.
+run_dir() {
+  local base="$XDG_RUNTIME_DIR/$1" d pid
+  mkdir -p -m 700 "$base"
+  for d in "$base"/*/; do
     pid="${d%/}"
     pid="${pid##*/}"
     if [[ "$pid" =~ ^[0-9]+$ ]] && ! kill -0 "$pid" 2>/dev/null; then
       rm -rf -- "$d"
     fi
   done
-  AGENT_STARTUP_PROMPT_DIR="$startup_base/$$"
-  rm -rf -- "$AGENT_STARTUP_PROMPT_DIR"
-  mkdir -m 700 "$AGENT_STARTUP_PROMPT_DIR"
-  export AGENT_STARTUP_PROMPT_DIR
+  RUN_DIR="$base/$$"
+  rm -rf -- "$RUN_DIR"
+  mkdir -m 700 "$RUN_DIR"
+}
+export AGENT_PROVISION="${PROVISION[*]}"
+if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+  run_dir agent-startup-prompt
+  export AGENT_STARTUP_PROMPT_DIR="$RUN_DIR"
+fi
+
+# OpenCode config fragments of this run (notes/agent-plan.md,
+# "OpenChamber"): provisioners write <provisioner>.json here, and the
+# provisioner opencode-config merges them.
+if [[ "$UI" == openchamber ]]; then
+  [[ -n "${XDG_RUNTIME_DIR:-}" ]] || die "ui = openchamber needs XDG_RUNTIME_DIR"
+  run_dir agent-opencode
+  export AGENT_OPENCODE_CONFIG_DIR="$RUN_DIR"
 fi
 
 for kv in "${ENV_SET[@]}"; do
@@ -273,10 +502,11 @@ done
 # $AGENT_PROFILE_DIR/claude-code from the shared input
 # (AGENT_CLAUDE_SHARED, default ~/.claude) and the overrides. The
 # provisioners and the command get it as CLAUDE_CONFIG_DIR. A
-# CLAUDE_CONFIG_DIR set in .agentrc (env.CLAUDE_CONFIG_DIR) turns this off.
+# CLAUDE_CONFIG_DIR set in .agentrc (env.CLAUDE_CONFIG_DIR) turns this off,
+# and so does a ui other than claude-desktop.
 CONFIG_BUILD="$AGENT_HOME/lib/claude-config-build"
 BUILT_CONFIG=
-if [[ " ${ENV_SET[*]%%=*} " != *" CLAUDE_CONFIG_DIR "* ]]; then
+if [[ "$UI" == claude-desktop && " ${ENV_SET[*]%%=*} " != *" CLAUDE_CONFIG_DIR "* ]]; then
   BUILT_CONFIG="$AGENT_PROFILE_DIR/claude-code"
   "$CONFIG_BUILD" prepare --shared "${AGENT_CLAUDE_SHARED:-$HOME/.claude}" \
     --overrides "$AGENT_PROFILE_DIR/overrides" --built "$BUILT_CONFIG" \
@@ -298,14 +528,16 @@ done
 if [[ "$USE_KLOD" == yes ]]; then
   CHAIN+=("$KLOD")
   [[ "$USE_DOCKER" == yes ]] || CHAIN+=(--no-docker)
-  [[ "$USE_GIT" == write ]] || CHAIN+=(--git-read-only)
-  for g in "${EXEC_GRANTS[@]}"; do
-    CHAIN+=(--exec-grant "$g")
+  for r in "${RESTRICT_EXEC[@]}"; do
+    CHAIN+=(--exec-layer "$r")
   done
+  # git = read applies to the layers when restrict-exec names where the
+  # restriction goes; the sandbox profile then keeps write access.
+  [[ "$USE_GIT" == write || ${#RESTRICT_EXEC[@]} -gt 0 ]] || CHAIN+=(--git-read-only)
   CHAIN+=(--deny "$AGENT_SECRETS_DIR")
   CHAIN+=(--run "$PWD" --)
 fi
 CHAIN+=("${COMMAND[@]}" "$@")
 
-echo "agent: profile: $PROFILE; provision: ${PROVISION[*]:-none}; klod: $USE_KLOD; docker: $USE_DOCKER; git: $USE_GIT; exec-grant: ${EXEC_GRANTS[*]:-none}; command: ${COMMAND[*]} $*" >&2
+echo "agent: ${RC_PROFILE:+profile: $RC_PROFILE; }ui: $UI; state: $PROFILE; provision: ${PROVISION[*]:-none}; klod: $USE_KLOD; docker: $USE_DOCKER; git: $USE_GIT; restrict-exec: ${RESTRICT_EXEC[*]:-none}; command: ${COMMAND[*]} $*" >&2
 exec "${CHAIN[@]}"

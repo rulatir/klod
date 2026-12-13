@@ -18,9 +18,8 @@
 # The hook writes no permission decision and exits 0 in every case, so it
 # neither allows nor blocks the tool call.
 #
-# In a sandbox started with --git-read-only, git add needs the right
-# git-write: .agentrc line
-#   exec-grant = hooks/changelist-add-new-files git-write
+# In a sandbox that applies git-read-only to this process, git add fails and
+# the files stay out of the changelist.
 #
 # Register it in a project's .claude/settings.local.json:
 #   "PreToolUse": [{

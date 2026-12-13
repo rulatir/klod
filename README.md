@@ -1,13 +1,30 @@
 # klod
 A simple bubblewrapper to host an AI harness.
 
-- `klod [project-dir]` starts a shell in which the paths listed in
-  `<project-dir>/.agentsdeny` are denied.
+klod runs a command in a bubblewrap sandbox, under an AppArmor profile that
+allows everything and denies the paths klod is given. klod keeps those
+denials in named rule groups:
+
+- `deny-list`: the entries of `<project-dir>/.agentsdeny` without a prefix,
+  and the paths given with `--deny`.
+- `agent-only`: the `.agentsdeny` entries written with the prefix
+  `agent-only:`.
+- `git-read-only`: the Git repository state that `--git-read-only` makes
+  read-only.
+
+The sandbox profile always applies `deny-list`, and it applies
+`git-read-only` when the flag is given.
+
+- `klod [project-dir]` starts a shell in that sandbox.
 - `klod --run [project-dir] -- <command>` runs `<command>` there in place of
   the shell.
-- `klod --exec-grant <exe>=<right>` runs one executable inside klod's
-  directory with rights that the rest of the sandbox lacks. Each right is a
-  file in `grants/` that names the deny-rule groups it lifts.
+- `klod --exec-layer <exe>[=<group>,...]` starts a layer at `<exe>`. A layer
+  is a second AppArmor profile that is stacked on the sandbox profile when
+  `<exe>` runs: both profiles stay applied to `<exe>` and to every process
+  it starts, so the process can only lose access, never gain it. The layer
+  applies the rule groups named after `=`, and a bare option applies every
+  group. `agent-only` entries are denied only to layers, so the app that
+  starts the agent keeps access to them while the agent does not.
 - `agent` reads `./.agentrc`, runs its provisioners (`provisioners/`), then
   klod, then the agent UI it names. See `notes/agent-plan.md`.
 

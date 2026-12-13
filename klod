@@ -1,5 +1,5 @@
 #!/bin/bash
-# klod [--no-docker] [--git-read-only] [--deny <path>]... [--exec-grant <exe>=<right>[,<right>]...]... [project-dir]
+# klod [--no-docker] [--git-read-only] [--deny <path>]... [--exec-layer <exe>[=<group>[,<group>]...]]... [project-dir]
 # klod [same options] --run [project-dir] -- <command> [args...]
 # klod --init
 #
@@ -10,19 +10,27 @@
 # sandbox runs. bwrap runs under that profile and adds the per-sandbox Claude
 # Code daemon directory and the KLOD_PROJECT_DIR marker.
 #
+# An .agentsdeny entry prefixed with "agent-only:" is denied only to stacked
+# layers (--exec-layer), not to the sandbox profile itself: it constrains the
+# agent that runs under the layer, while the app that starts the agent keeps
+# access. An entry without the prefix protects the path from the whole
+# sandbox. The prefix is followed by the path, with optional spaces:
+#   agent-only: /home/me/projects/x/internment/gh
+#
 # The profile does not stop a connection to a Unix socket.
 #
-# --no-docker, --git-read-only, --deny and --exec-grant come before every
+# --no-docker, --git-read-only, --deny and --exec-layer come before every
 # other argument, in any order.
 #
-# klod --deny <path> ... denies <path> like an entry of .agentsdeny. agent
-# uses it for the directory that holds a project's tokens.
+# klod --deny <path> ... denies <path> like an .agentsdeny entry without a
+# prefix. agent uses it for the directory that holds a project's tokens.
 #
 # A process inside the sandbox has ptrace access only to processes of the
 # same sandbox. It cannot read the environment or the memory of a process
 # outside (/proc/<pid>/environ, /proc/<pid>/mem). The argument list of every
 # process stays readable (/proc/<pid>/cmdline): the kernel asks for no ptrace
-# access there.
+# access there. A stacked layer profile of --exec-layer has no ptrace access
+# to the sandbox profile above it.
 #
 # klod --no-docker ... starts the sandbox without the group docker, with a
 # second sudo command, so no process inside reaches the Docker daemon through
@@ -34,24 +42,35 @@
 # change it fail (git add, reset, commit, checkout, stash, branch, config).
 # klod stops when <project-dir> is not in a Git repository.
 #
-# The profile's deny rules come in named groups: deny-list (the entries of
-# .agentsdeny and --deny) and git-read-only (--git-read-only).
+# The profile's deny rules come in named groups: deny-list (the .agentsdeny
+# entries without a prefix and --deny), agent-only (the .agentsdeny entries
+# prefixed with "agent-only:") and git-read-only (--git-read-only). The
+# sandbox profile always applies deny-list and applies git-read-only with
+# the flag; a stacked layer applies the groups that --exec-layer names.
+# klod resolves the Git paths whenever any profile of the sandbox applies
+# git-read-only, whether the flag or a layer asked for it.
 #
-# klod --exec-grant <exe>=<right>[,<right>]... gives one executable rights
-# that the rest of the sandbox does not have. <exe> is a path relative to
-# klod's own directory; klod stops when it is absolute or does not resolve to
-# an executable regular file inside that directory. Each <right> is a file
-# grants/<right> in klod's directory; its lines "lifts = <group>..." name
-# the rule groups that the right removes. klod adds a child profile for the
-# executable, which is the sandbox profile without the lifted groups, and a
-# rule that runs the executable under it. Every process that the executable
-# starts stays under the child profile. klod stops on an unknown right, an
-# unknown group, or an executable bound twice. A right can lift only deny
-# rules: --no-docker removes a group from the sandbox's processes, and no
-# profile gives it back.
+# klod --exec-layer <exe>[=<group>[,<group>]...] runs <exe> and every process
+# it starts under a stacked profile: the sandbox profile stays applied and
+# the layer adds the listed rule groups on top. <exe> is an absolute path or
+# a path relative to klod's directory; klod resolves it and requires an
+# executable regular file. A group name adds that group and an option
+# without a list applies every group (fully restricted). A stack can only
+# take access away, so a layer cannot remove a group: klod stops on an
+# unknown group, on a name prefixed with "-", or on an executable bound
+# twice by two layers. The option may appear more than once, one executable
+# per option. The layer profile has no change_profile rule and no ptrace
+# access to the sandbox profile.
 #
-# A listed socket that exists when klod starts, and that the user reaches
-# through a group, is put out of reach the same way.
+# A layer stacks instead of switching to a nested profile because bwrap
+# sets no_new_privs, and the kernel then refuses every profile transition
+# that would drop a confining profile, however strict the target is. The
+# same flag keeps a process inside from gaining privileges, so klod keeps
+# it and uses the transition that no_new_privs allows.
+#
+# A socket in deny-list (or from --deny) that exists when klod starts, and
+# that the user reaches through a group, is put out of reach the same way.
+# An agent-only socket is not: the rest of the sandbox needs its group.
 #
 # Needs AppArmor active in the kernel. Loading the profile runs one sudo
 # command, which asks for the password; the same command unloads the
@@ -69,7 +88,7 @@ set -e
 NO_DOCKER=no
 GIT_READ_ONLY=no
 EXTRA_DENY=()
-EXEC_GRANTS=()
+EXEC_LAYERS=()
 while :; do
   case "$1" in
     --no-docker) NO_DOCKER=yes; shift ;;
@@ -77,9 +96,11 @@ while :; do
     --deny)
       [[ -n "${2:-}" ]] || { echo "klod: --deny needs a path" >&2; exit 2; }
       EXTRA_DENY+=("$2"); shift 2 ;;
-    --exec-grant)
-      [[ "${2:-}" == ?*=?* ]] || { echo "klod: --exec-grant needs <exe>=<right>[,<right>]..." >&2; exit 2; }
-      EXEC_GRANTS+=("$2"); shift 2 ;;
+    --exec-layer)
+      [[ -n "${2:-}" && "$2" != -* ]] || { echo "klod: --exec-layer needs <exe>[=<group>[,<group>]...]" >&2; exit 2; }
+      EXEC_LAYERS+=("$2"); shift 2 ;;
+    --run|--print-profile|--init|--) break ;;
+    --*) echo "klod: unknown option $1" >&2; exit 2 ;;
     *) break ;;
   esac
 done
@@ -122,7 +143,10 @@ if [[ $MODE != print && "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/nu
 fi
 
 BWRAP_ARGS=(--dev-bind / /)
+# DENY_PATHS: entries the sandbox profile denies (deny-list).
+# AGENT_ONLY_PATHS: entries only stacked layers deny (agent-only).
 DENY_PATHS=()
+AGENT_ONLY_PATHS=()
 
 # expand_entry <entry>
 # Writes <entry> to EXPANDED with a leading "~" or "~/" replaced by $HOME and
@@ -160,6 +184,16 @@ if [[ -f "$SECRETS_FILES" ]]; then
     entry="${entry%"${entry##*[![:space:]]}"}"
     [[ -z "$entry" || "$entry" =~ ^# ]] && continue
 
+    # "agent-only:" puts the entry in the agent-only group, which only a
+    # stacked layer applies. Without the prefix the entry is in deny-list.
+    group=deny-list
+    if [[ "$entry" == agent-only:* ]]; then
+      group=agent-only
+      entry="${entry#agent-only:}"
+      entry="${entry#"${entry%%[![:space:]]*}"}"
+      [[ -n "$entry" ]] || die ".agentsdeny: agent-only: needs a path"
+    fi
+
     # An unset variable would expand to "" and turn "$FOO/secret" into
     # "/secret", so the entry is skipped.
     if ! expand_entry "$entry"; then
@@ -178,7 +212,11 @@ if [[ -f "$SECRETS_FILES" ]]; then
     # names the resolved path (/var/run/docker.sock is /run/docker.sock).
     # realpath -m also resolves "..", and accepts paths that do not exist yet.
     resolved="$(realpath -m -- "$target")"
-    [[ " ${DENY_PATHS[*]} " == *" $resolved "* ]] || DENY_PATHS+=("$resolved")
+    if [[ "$group" == agent-only ]]; then
+      [[ " ${AGENT_ONLY_PATHS[*]} " == *" $resolved "* ]] || AGENT_ONLY_PATHS+=("$resolved")
+    else
+      [[ " ${DENY_PATHS[*]} " == *" $resolved "* ]] || DENY_PATHS+=("$resolved")
+    fi
   done < "$SECRETS_FILES"
 fi
 
@@ -188,56 +226,87 @@ for p in "${EXTRA_DENY[@]}"; do
   [[ " ${DENY_PATHS[*]} " == *" $resolved "* ]] || DENY_PATHS+=("$resolved")
 done
 
-# --git-read-only: the paths that hold the repository's state. The common
-# directory has the objects, refs, index and config; in a linked worktree
-# <project-dir>/.git is a file that names the worktree's own directory
-# inside the common directory.
+KLOD_HOME=$(dirname "$(realpath -e -- "${BASH_SOURCE[0]}")")
+RULE_GROUPS=(deny-list agent-only git-read-only)
+
+# The rule groups of the sandbox profile: deny-list always, git-read-only
+# with --git-read-only. Each child profile applies its set.
+ROOT_GROUPS=(deny-list)
+[[ $GIT_READ_ONLY == yes ]] && ROOT_GROUPS+=(git-read-only)
+
+# CHILD_GROUPS is the working rule-group set of the layer profile being built.
+# groups_add <group>: appends <group> to CHILD_GROUPS unless it is there.
+groups_add() {
+  local g
+  for g in "${CHILD_GROUPS[@]}"; do [[ "$g" == "$1" ]] && return 0; done
+  CHILD_GROUPS+=("$1")
+}
+
+# --exec-layer: LAYER_EXES[i] is the resolved executable of option i and
+# LAYER_GROUPS[i] the rule groups that its stacked profile adds, or every
+# group when no list is given.
+LAYER_EXES=()
+LAYER_GROUPS=()
+for spec in "${EXEC_LAYERS[@]}"; do
+  exe_name="${spec%%=*}"
+  if [[ "$spec" == *=* ]]; then
+    group_list="${spec#*=}"
+    [[ -n "$group_list" ]] \
+      || die "--exec-layer $spec: the group list after = is empty; no shell started"
+  else
+    group_list=""
+  fi
+  if [[ "$exe_name" == /* ]]; then
+    exe_path="$exe_name"
+  else
+    exe_path="$KLOD_HOME/$exe_name"
+  fi
+  exe=$(realpath -e -- "$exe_path" 2>/dev/null) \
+    || die "--exec-layer $spec: $exe_path does not exist; no shell started"
+  [[ -f "$exe" && -x "$exe" ]] \
+    || die "--exec-layer $spec: $exe is not an executable regular file; no shell started"
+  [[ " ${LAYER_EXES[*]} " != *" $exe "* ]] \
+    || die "--exec-layer $spec: $exe is bound twice; no shell started"
+  if [[ -z "$group_list" ]]; then
+    CHILD_GROUPS=("${RULE_GROUPS[@]}")
+  else
+    CHILD_GROUPS=()
+    IFS=, read -ra group_names <<< "$group_list"
+    for name in "${group_names[@]}"; do
+      [[ -n "$name" ]] || die "--exec-layer $spec: empty group name; no shell started"
+      [[ "$name" != -* ]] \
+        || die "--exec-layer $spec: the layer stacks onto the sandbox profile, so it cannot remove $name; no shell started"
+      [[ " ${RULE_GROUPS[*]} " == *" $name "* ]] \
+        || die "--exec-layer $spec: unknown rule group $name; no shell started"
+      groups_add "$name"
+    done
+  fi
+  LAYER_EXES+=("$exe")
+  LAYER_GROUPS+=("${CHILD_GROUPS[*]}")
+done
+
+# --git-read-only and layers that apply it: the paths that hold the
+# repository's state. The common directory has the objects, refs, index and
+# config; in a linked worktree <project-dir>/.git is a file that names the
+# worktree's own directory inside the common directory. klod resolves them
+# whenever any profile of the sandbox applies git-read-only.
 GIT_RO_PATHS=()
-if [[ $GIT_READ_ONLY == yes ]]; then
+NEED_GIT_RO=no
+[[ " ${ROOT_GROUPS[*]} " == *" git-read-only "* ]] && NEED_GIT_RO=yes
+for groups in "${LAYER_GROUPS[@]}"; do
+  [[ " $groups " == *" git-read-only "* ]] && NEED_GIT_RO=yes
+done
+if [[ $NEED_GIT_RO == yes ]]; then
+  why="--exec-layer"
+  [[ $GIT_READ_ONLY == yes ]] && why="--git-read-only"
   git_common=$(git -C "$PROJECT_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) \
-    || die "--git-read-only: $PROJECT_DIR is not in a Git repository; no shell started"
+    || die "$why: $PROJECT_DIR is not in a Git repository; no shell started"
   git_top=$(git -C "$PROJECT_DIR" rev-parse --show-toplevel 2>/dev/null) || git_top=""
   for p in "$git_common" ${git_top:+"$git_top/.git"}; do
     resolved="$(realpath -m -- "$p")"
     [[ " ${GIT_RO_PATHS[*]} " == *" $resolved "* ]] || GIT_RO_PATHS+=("$resolved")
   done
 fi
-
-# --exec-grant: GRANT_EXES[i] is the resolved executable of binding i and
-# GRANT_LIFTS[i] the space-separated rule groups that its rights lift.
-KLOD_HOME=$(dirname "$(realpath -e -- "${BASH_SOURCE[0]}")")
-GRANTS_DIR="$KLOD_HOME/grants"
-RULE_GROUPS=(deny-list git-read-only)
-GRANT_EXES=()
-GRANT_LIFTS=()
-for binding in "${EXEC_GRANTS[@]}"; do
-  rel="${binding%%=*}"
-  rights="${binding#*=}"
-  [[ "$rel" != /* ]] \
-    || die "--exec-grant $binding: the executable must be a path relative to $KLOD_HOME; no shell started"
-  exe=$(realpath -e -- "$KLOD_HOME/$rel" 2>/dev/null) \
-    || die "--exec-grant $binding: $KLOD_HOME/$rel does not exist; no shell started"
-  [[ "$exe" == "$KLOD_HOME"/* && -f "$exe" && -x "$exe" ]] \
-    || die "--exec-grant $binding: $exe is not an executable regular file inside $KLOD_HOME; no shell started"
-  [[ " ${GRANT_EXES[*]} " != *" $exe "* ]] \
-    || die "--exec-grant $binding: $exe is bound twice; no shell started"
-  lifts=()
-  IFS=, read -ra right_names <<< "$rights"
-  for right in "${right_names[@]}"; do
-    [[ "$right" =~ ^[A-Za-z0-9_-]+$ && -f "$GRANTS_DIR/$right" ]] \
-      || die "--exec-grant $binding: no right $right in $GRANTS_DIR; no shell started"
-    while IFS= read -r line || [[ -n "$line" ]]; do
-      [[ "$line" =~ ^[[:space:]]*lifts[[:space:]]*=(.*)$ ]] || continue
-      for group in ${BASH_REMATCH[1]}; do
-        [[ " ${RULE_GROUPS[*]} " == *" $group "* ]] \
-          || die "$GRANTS_DIR/$right: unknown rule group $group; no shell started"
-        [[ " ${lifts[*]} " == *" $group "* ]] || lifts+=("$group")
-      done
-    done < "$GRANTS_DIR/$right"
-  done
-  GRANT_EXES+=("$exe")
-  GRANT_LIFTS+=("${lifts[*]}")
-done
 
 # aa_quote <path> [glob suffix]: <path> as a quoted AppArmor path, with the
 # characters that AppArmor reads as glob or variable syntax escaped, so the
@@ -261,31 +330,48 @@ aa_quote() {
 PROJECT_NAME="${PROJECT_DIR##*/}"
 PROFILE_NAME="klod_${PROJECT_NAME//[^A-Za-z0-9_-]/_}_$$"
 
-# write_rules <indent> <lifted groups>: the rules of the sandbox profile,
-# without the rule groups named in <lifted groups> (space-separated).
+# LAYER_NAMES[i] is the top-level profile that --exec-layer option i stacks.
+# It keeps the pid at the end, so the unload loop reads the pid from the name.
+LAYER_NAMES=()
+for i in "${!LAYER_EXES[@]}"; do
+  LAYER_NAMES[i]="${PROFILE_NAME%_$$}_l${i}_$$"
+done
+
+# write_rules <indent> <groups> <child> [peer]: the rules of one profile,
+# with the deny rules of the rule groups in <groups> (space-separated).
+# <child> is "yes" for a stacked profile: it gets no change_profile rule and
+# no ptrace access to the parent profile, so it cannot reach a profile with
+# fewer groups. [peer] is the profile's own name, so that it can still ptrace
+# its own processes.
 write_rules() {
-  local in="$1" lifted=" $2 " rule p
+  local in="$1" groups=" $2 " child="$3" peer="${4:-}" rule p
   for rule in file capability network mount remount umount pivot_root signal \
-              dbus unix userns change_profile mqueue io_uring; do
+              dbus unix userns mqueue io_uring; do
     echo "$in$rule,"
   done
+  [[ "$child" == yes ]] || echo "${in}change_profile,"
   # ptrace access (reading /proc/<pid>/environ and /proc/<pid>/mem, tracing)
   # from a process of this sandbox reaches only processes of this sandbox,
-  # the child profiles of --exec-grant included. A process outside that
-  # runs without a profile may read and trace the processes inside, as
-  # before.
-  echo "${in}ptrace peer=$PROFILE_NAME,"
+  # the nested profiles included. A process outside that runs without a
+  # profile may read and trace the processes inside, as before.
   echo "${in}ptrace peer=$PROFILE_NAME//*,"
+  [[ "$child" == yes ]] || echo "${in}ptrace peer=$PROFILE_NAME,"
+  [[ -z "$peer" ]] || echo "${in}ptrace peer=$peer,"
   echo "${in}ptrace (readby, tracedby) peer=unconfined,"
   echo
-  if [[ "$lifted" != *" deny-list "* ]]; then
+  if [[ "$groups" == *" deny-list "* ]]; then
     for p in "${DENY_PATHS[@]}"; do
+      echo "${in}deny $(aa_quote "${p%/}" '{,/,/**}') rwlkmx,"
+    done
+  fi
+  if [[ "$groups" == *" agent-only "* ]]; then
+    for p in "${AGENT_ONLY_PATHS[@]}"; do
       echo "${in}deny $(aa_quote "${p%/}" '{,/,/**}') rwlkmx,"
     done
   fi
   # w covers creating, deleting, renaming and changing a file; l is a hard
   # link. Reading stays allowed.
-  if [[ "$lifted" != *" git-read-only "* ]]; then
+  if [[ "$groups" == *" git-read-only "* ]]; then
     for p in "${GIT_RO_PATHS[@]}"; do
       echo "${in}deny $(aa_quote "${p%/}" '{,/,/**}') wl,"
     done
@@ -297,18 +383,21 @@ write_profile() {
   echo 'abi <abi/4.0>,'
   echo
   echo "profile $PROFILE_NAME flags=(attach_disconnected,mediate_deleted) {"
-  write_rules "  " ""
-  # --exec-grant: binding i runs under the child profile grant_<i>. The exact
-  # path of the exec rule takes precedence over the exec permission that the
-  # rule "file," gives every other path.
-  for i in "${!GRANT_EXES[@]}"; do
+  write_rules "  " "${ROOT_GROUPS[*]}" no
+  # --exec-layer: option i stacks the top-level profile layer_<i> onto the
+  # sandbox profile. A stack can only take access away, so the rule adds the
+  # layer's rules instead of replacing the sandbox's.
+  for i in "${!LAYER_EXES[@]}"; do
     echo
-    echo "  $(aa_quote "${GRANT_EXES[$i]}") cx -> grant_$i,"
-    echo "  profile grant_$i flags=(attach_disconnected,mediate_deleted) {"
-    write_rules "    " "${GRANT_LIFTS[$i]}"
-    echo "  }"
+    echo "  $(aa_quote "${LAYER_EXES[$i]}") ix -> &${LAYER_NAMES[$i]},"
   done
   echo "}"
+  for i in "${!LAYER_EXES[@]}"; do
+    echo
+    echo "profile ${LAYER_NAMES[$i]} flags=(attach_disconnected,mediate_deleted) {"
+    write_rules "  " "${LAYER_GROUPS[$i]}" yes "${LAYER_NAMES[$i]}"
+    echo "}"
+  done
 }
 
 if [[ $MODE == print ]]; then
@@ -323,13 +412,15 @@ write_profile > "$PROFILE_FILE"
 
 # One sudo command loads this sandbox's profile and unloads the profiles of
 # klod sandboxes whose process has exited (the profile name ends in the pid
-# of the shell's bwrap, which keeps klod's pid through exec).
-echo "klod: loading AppArmor profile $PROFILE_NAME (${#DENY_PATHS[@]} denied paths) with sudo" >&2
+# of the shell's bwrap, which keeps klod's pid through exec). A nested
+# profile has the same pid after "//", so the pid is taken from the part
+# before the suffix, and the sort removes children before their parent.
+echo "klod: loading AppArmor profile $PROFILE_NAME ($(( ${#DENY_PATHS[@]} + ${#AGENT_ONLY_PATHS[@]} )) denied paths) with sudo" >&2
 sudo bash -c '
   set -e
   apparmor_parser -r -- "$1"
-  for name in $(sed -n "s/^\(klod_[A-Za-z0-9_-]*_\([0-9]*\)\) (.*/\1 \2/p" /sys/kernel/security/apparmor/profiles | awk "{print \$1\":\"\$2}"); do
-    pid=${name##*:}; name=${name%:*}
+  for entry in $(sed -n "s#^\(klod_[A-Za-z0-9_-]*_\([0-9]*\)\(//[^ ]*\)\?\) (.*#\1:\2#p" /sys/kernel/security/apparmor/profiles | LC_ALL=C sort); do
+    pid=${entry##*:}; name=${entry%:*}
     [ "$name" = "$2" ] && continue
     kill -0 "$pid" 2>/dev/null || printf "%s" "$name" > /sys/kernel/security/apparmor/.remove
   done

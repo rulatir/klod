@@ -1,8 +1,0 @@
-#!/bin/bash
-# Test executable for klod --exec-grant. Runs git add on its arguments in
-# the current directory and prints "add=<exit status>", then tries to read
-# .env and prints "env=<exit status>".
-git add -- "$@" >/dev/null 2>&1
-printf 'add=%s ' $?
-cat .env >/dev/null 2>&1
-echo "env=$?"
