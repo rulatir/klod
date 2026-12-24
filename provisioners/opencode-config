@@ -21,6 +21,19 @@ OpenCode's V1 docs describe OPENCODE_CONFIG; the V2 docs do not. Before
 with the variable set and stops when the config sources it lists do not
 include the file.
 
+It also gives OpenChamber's Electron app a profile of its own:
+OPENCHAMBER_DESKTOP_USER_DATA_DIR is $AGENT_PROFILE_DIR/openchamber-electron,
+which moves the Electron profile with its single-instance lock (OpenChamber
+Desktop's README), so a second agent run starts a second OpenChamber
+instance instead of handing its window to the first. The first time, the
+provisioner copies the previous default profile ($XDG_CONFIG_HOME/OpenChamber)
+into the new one, so the app opens where it left off: the old state replaces
+what an earlier incomplete run may have written there. A marker file keeps
+this to one copy, the single-instance files are left out, and a live
+instance delays the copy to a later run.
+OPENCHAMBER_DATA_DIR is not changed: the backend state stays where .agentrc
+or the app puts it.
+
 Put it after the provisioners that write fragments (github-mcp,
 changelist-mcp, sideshow). It has no settings and exits with <command>'s
 status. Design: notes/agent-plan.md, "OpenChamber".
@@ -30,6 +43,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -54,6 +68,76 @@ def deep_merge(into, frm):
             deep_merge(into[key], value)
         else:
             into[key] = value
+
+
+SINGLETON_FILES = ("SingletonLock", "SingletonCookie", "SingletonSocket")
+
+
+def copy_over(src, dst):
+    """Copies src into dst, replacing what dst has; singleton and special files stay out.
+
+    The source is the profile of earlier runs, so its state wins over a
+    profile that an incomplete run already created in dst. Sockets, fifos
+    and device nodes are not regular files and cannot be copied, so they are
+    skipped (for example OpenChamber's run/server.sock).
+    """
+    for entry in os.scandir(src):
+        if entry.name in SINGLETON_FILES:
+            continue
+        target = os.path.join(dst, entry.name)
+        if entry.is_dir(follow_symlinks=False):
+            os.makedirs(target, mode=0o700, exist_ok=True)
+            copy_over(entry.path, target)
+        elif entry.is_symlink():
+            if os.path.lexists(target):
+                os.unlink(target)
+            os.symlink(os.readlink(entry.path), target)
+        elif entry.is_file(follow_symlinks=False):
+            shutil.copy2(entry.path, target)
+
+
+def profile_in_use(profile_dir):
+    """Whether a live process of this machine holds profile_dir's lock."""
+    try:
+        target = os.readlink(os.path.join(profile_dir, "SingletonLock"))
+    except OSError:
+        return False
+    host, _, pid = target.rpartition("-")
+    if host != os.uname().nodename or not pid.isdigit():
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def migrate_electron_profile(new_dir):
+    """Copies the Electron profile of earlier runs into new_dir, once.
+
+    Earlier runs used Electron's default profile,
+    $XDG_CONFIG_HOME/OpenChamber. Its files replace those new_dir already
+    has, because a run of the incomplete provisioner may have written a
+    fresh profile there whose blank state must not win. The single-instance
+    files of a possibly running old instance are left out, and while a live
+    instance holds new_dir the copy waits for a later run. A marker in
+    new_dir keeps the copy to one migration.
+    """
+    marker = os.path.join(new_dir, ".migrated-from-default-profile")
+    if os.path.exists(marker):
+        return
+    old = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                       "OpenChamber")
+    if os.path.isdir(old) and os.path.realpath(old) != os.path.realpath(new_dir):
+        if profile_in_use(new_dir):
+            say(f"{new_dir} is in use by a running OpenChamber; the profile copy waits for its end")
+            return
+        copy_over(old, new_dir)
+        say(f"copied the previous Electron profile {old} into {new_dir}")
+    with open(marker, "w"):
+        pass
 
 
 def memory_dir(project):
@@ -134,6 +218,12 @@ def main():
 
     config = build_config(config_dir, os.getcwd())
     env = dict(os.environ, OPENCODE_CONFIG=config)
+    profile_dir = os.environ.get("AGENT_PROFILE_DIR")
+    if profile_dir and not env.get("OPENCHAMBER_DESKTOP_USER_DATA_DIR"):
+        user_data = os.path.join(profile_dir, "openchamber-electron")
+        os.makedirs(user_data, mode=0o700, exist_ok=True)
+        migrate_electron_profile(user_data)
+        env["OPENCHAMBER_DESKTOP_USER_DATA_DIR"] = user_data
     paths = loaded_config_paths(env)
     if paths is None:
         die("cannot read OpenCode's config sources (opencode debug config --standalone)")
