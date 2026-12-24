@@ -27,6 +27,13 @@ The sandbox profile always applies `deny-list`, and it applies
   starts the agent keeps access to them while the agent does not.
 - `agent` reads `./.agentrc`, runs its provisioners (`provisioners/`), then
   klod, then the agent UI it names. See `notes/agent-plan.md`.
+- Federation: a profile's `federation = <file>` in `.agentrc` joins a
+  manifest of member project directories (`member = <dir>` lines). Every
+  member's `.agentsdeny` is merged into the sandbox, resolved against that
+  member's directory. The project that starts `agent` must be a member; other
+  invalid member entries are warnings and are ignored. `agent --federation
+  <file>` overrides the manifest for one run, and `--no-federation` disables
+  it.
 
 Tests: `test/run-tests.sh` (klod) and `test/agent-tests.sh` (agent). Both
 need `sudo` for their AppArmor tests.

@@ -5,8 +5,8 @@
 #
 # Most tests use klod = no and stand-in provisioners, and need neither sudo
 # nor AWS. The [klod] tests start klod, which loads an AppArmor profile with
-# sudo; they run only when sudo works without a password prompt
-# (run `sudo -v` first) and are reported as SKIP otherwise.
+# sudo; they need sudo without a password prompt (run `sudo -v` first) and
+# fail otherwise.
 
 set -u
 
@@ -29,12 +29,11 @@ echo "=== agent-tests $(date '+%Y-%m-%d %H:%M:%S%z') ==="
 
 PASS=0
 FAIL=0
-SKIP=0
 FAILED_NAMES=()
 
 ok()   { PASS=$((PASS+1)); printf '  ok   %s\n' "$1"; }
+# A test that cannot run is a failure: there is no skip category.
 nope() { FAIL=$((FAIL+1)); FAILED_NAMES+=("$1"); printf '  FAIL %s\n     %s\n' "$1" "$2"; }
-skip() { SKIP=$((SKIP+1)); printf '  SKIP %s\n     %s\n' "$1" "$2"; }
 
 FIXTURES=()
 new_fixture() {
@@ -278,6 +277,105 @@ expect "a name twice in provision = stops" 1 "p1 is listed twice" "$D" \
 expect "an unknown provisioner from an edit stops" 1 "no provisioner p9" "$D" "$PB"$'provision: p9' a
 echo
 
+echo "[federation] manifest, join pointer, membership and permissive peers"
+D=$(new_fixture)
+expect "federation with klod = no stops" 1 "federation needs klod = yes" "$D" \
+  $'command = true\nklod = no\nfederation = ../missing'
+expect "--federation and --no-federation together stop" 1 "cannot be combined" "$D" \
+  $'command = true\nklod = no' --federation ../missing --no-federation
+out=$(run_agent "$D" $'command = echo solo\nklod = no\nfederation = ../missing' --no-federation); st=$?
+[[ $st -eq 0 && "$out" == *solo* ]] \
+  && ok "--no-federation ignores the configured federation" \
+  || nope "--no-federation ignores the configured federation" "status $st, output: $out"
+out=$(run_agent "$D" $'command = true\nklod = yes\nfederation = ../missing'); st=$?
+[[ $st -eq 1 && "$out" == *"federation file"*"is not readable"* ]] \
+  && ok "an unreadable federation file stops" \
+  || nope "an unreadable federation file stops" "status $st, output: $out"
+
+F=$(new_fixture)
+mkdir -p "$F/primary"
+printf 'member = primary\n' > "$F/.agentfederation"
+printf '.agentsdeny\n' > "$F/primary/.agentsdeny"
+out=$(run_agent "$F/primary" $'command = true\nklod = yes' --federation ../.agentfederation); st=$?
+[[ $st -eq 1 && "$out" == *"does not list .agentrc"* ]] \
+  && ok "--federation overrides the configured federation for one run" \
+  || nope "--federation overrides the configured federation for one run" "status $st, output: $out"
+
+F=$(new_fixture)
+mkdir -p "$F/primary" "$F/other"
+printf 'member = other\n' > "$F/.agentfederation"
+printf '.agentrc\n.agentsdeny\n' > "$F/primary/.agentsdeny"
+out=$(run_agent "$F/primary" $'command = true\nklod = yes\nfederation = ../.agentfederation'); st=$?
+[[ $st -eq 1 && "$out" == *"$F/primary is not a member of federation $F/.agentfederation"* \
+   && "$out" == *"members: $F/other"* ]] \
+  && ok "the project that points to a federation must be a member of it" \
+  || nope "the project that points to a federation must be a member of it" "status $st, output: $out"
+
+F=$(new_fixture)
+mkdir -p "$F/primary" "$F/peer" "$F/peer2" "$F/norc" "$F/nosub" "$F/nodeny"
+cat > "$F/.agentfederation" <<'EOF'
+member = primary
+member = peer
+member = peer2
+member = gone
+member = norc
+member = nosub
+member = nodeny
+EOF
+printf '.agentsdeny\n' > "$F/primary/.agentsdeny"
+cat > "$F/peer/.agentrc" <<'EOF'
+[common]
+federation = ../.agentfederation
+[dev : common]
+command = true
+klod = yes
+EOF
+printf '.agentrc\n.agentsdeny\n' > "$F/peer/.agentsdeny"
+cat > "$F/peer2/.agentrc" <<'EOF'
+federation = ../.agentfederation
+command = true
+klod = yes
+EOF
+printf '.agentrc\n.agentsdeny\n' > "$F/peer2/.agentsdeny"
+cat > "$F/nosub/.agentrc" <<'EOF'
+command = true
+klod = yes
+EOF
+printf '.agentsdeny\n' > "$F/nosub/.agentsdeny"
+cat > "$F/nodeny/.agentrc" <<'EOF'
+federation = ../.agentfederation
+command = true
+klod = yes
+EOF
+out=$(run_agent "$F/primary" $'command = true\nklod = yes\nfederation = ../.agentfederation'); st=$?
+[[ $st -eq 1 \
+   && "$out" == *"member gone: no such directory; ignored"* \
+   && "$out" == *"member norc: no .agentrc; ignored"* \
+   && "$out" == *"member nosub: .agentrc does not subscribe to this federation; ignored"* \
+   && "$out" == *"member nodeny: no .agentsdeny; ignored"* \
+   && "$out" != *"member peer:"* && "$out" != *"member peer2:"* \
+   && "$out" == *"does not list .agentrc"* ]] \
+  && ok "bad peer entries warn and are ignored; subscribed peers stay" \
+  || nope "bad peer entries warn and are ignored; subscribed peers stay" "status $st, output: $out"
+
+F=$(new_fixture)
+mkdir -p "$F/primary" "$F/peer"
+printf 'member = primary\nmember = peer\n' > "$F/.agentfederation"
+printf '.agentrc\n.agentsdeny\n' > "$F/primary/.agentsdeny"
+cat > "$F/peer/.agentrc" <<'EOF'
+[common]
+federation = ../.agentfederation
+[dev : common]
+command = true
+klod = yes
+EOF
+printf '.agentsdeny\n' > "$F/peer/.agentsdeny"
+out=$(run_agent "$F/primary" $'command = true\nklod = yes\nfederation = ../.agentfederation'); st=$?
+[[ $st -eq 1 && "$out" == *"federation member $F/peer: .agentsdeny does not list .agentrc"* ]] \
+  && ok "a subscribed peer's control files must be denied too" \
+  || nope "a subscribed peer's control files must be denied too" "status $st, output: $out"
+echo
+
 echo "[startup prompt] items from provisioners reach hooks/startup-prompt as one text"
 HOOK="$ROOT/hooks/startup-prompt"
 # Stand-in provisioners that add one startup prompt item each.
@@ -482,7 +580,7 @@ if command -v script >/dev/null 2>&1; then
     && ok "refused token: another project's token with the same content is not offered" \
     || nope "refused token: another project's token with the same content is not offered" "$out"
 else
-  skip "token prompt on a terminal" "the command script is not installed"
+  nope "token prompt on a terminal" "the command script is not installed"
 fi
 mv "$S/secrets/gh.token.kept" "$S/secrets/gh.token"
 out=$(gh_env env -u AGENT_SECRETS_DIR "$GH_PROV" -- true 2>&1); st=$?
@@ -633,10 +731,15 @@ if not os.path.exists("$O/hide-config") and os.environ.get("OPENCODE_CONFIG"):
 print(json.dumps(sources))
 EOF
 chmod +x "$O/bin/opencode"
-# oc_run <args...>: the provisioner with the fixture.
+# oc_run <args...>: the provisioner with the fixture. The OpenChamber
+# variables start unset, so the defaults are tested, not this session's.
+# XDG_CONFIG_HOME is the fixture, so the previous default Electron profile
+# is $O/xdg/OpenChamber.
 oc_run() {
-  (cd "$O/proj" && env AGENT_OPENCODE_CONFIG_DIR="$O/oc" AGENT_STARTUP_PROMPT_DIR="$O/prompt" \
-    PATH="$O/bin:$PATH" "$OC" "$@" 2>&1)
+  (cd "$O/proj" && unset OPENCHAMBER_DATA_DIR OPENCHAMBER_DESKTOP_USER_DATA_DIR \
+    && env XDG_CONFIG_HOME="$O/xdg" AGENT_OPENCODE_CONFIG_DIR="$O/oc" \
+      AGENT_STARTUP_PROMPT_DIR="$O/prompt" AGENT_PROFILE_DIR="$O/profile" \
+      PATH="$O/bin:$PATH" "$OC" "$@" 2>&1)
 }
 out=$(oc_run -- printenv OPENCODE_CONFIG); st=$?
 [[ $st -eq 0 && "$out" == *$'\n'"$O/oc/opencode.json"* ]] \
@@ -652,6 +755,54 @@ cfg=$(jq -c '[(.mcp.servers | keys), .instructions]' "$O/oc/opencode.json" 2>&1)
 out=$(oc_run -- bash -c 'exit 7'); st=$?
 [[ $st -eq 7 ]] && ok "opencode-config exits with the command's status" \
   || nope "opencode-config exits with the command's status" "status $st, output: $out"
+out=$(oc_run -- printenv OPENCHAMBER_DESKTOP_USER_DATA_DIR)
+[[ "$out" == *"$O/profile/openchamber-electron"* && -d "$O/profile/openchamber-electron" ]] \
+  && ok "the command runs with a per-profile OpenChamber Electron profile" \
+  || nope "the command runs with a per-profile OpenChamber Electron profile" "$out"
+out=$(cd "$O/proj" && env OPENCHAMBER_DATA_DIR="$O/custom" AGENT_OPENCODE_CONFIG_DIR="$O/oc" \
+  AGENT_STARTUP_PROMPT_DIR="$O/prompt" AGENT_PROFILE_DIR="$O/profile" PATH="$O/bin:$PATH" \
+  "$OC" -- printenv OPENCHAMBER_DATA_DIR 2>&1)
+[[ "$out" == *"$O/custom"* ]] \
+  && ok "the OpenChamber data directory is left as set" \
+  || nope "the OpenChamber data directory is left as set" "$out"
+# The previous default Electron profile is copied into the new one once,
+# over the fresh files an earlier incomplete run left there.
+mkdir -p "$O/xdg/OpenChamber/Local Storage/leveldb" "$O/xdg/OpenChamber/run"
+echo OLD_STATE > "$O/xdg/OpenChamber/Local Storage/leveldb/000001.log"
+ln -s "$(hostname)-12345" "$O/xdg/OpenChamber/SingletonLock"
+python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' \
+  "$O/xdg/OpenChamber/run/server.sock"
+rm -rf "$O/profile"
+mkdir -p "$O/profile/openchamber-electron/Local Storage/leveldb"
+echo BLANK_STATE > "$O/profile/openchamber-electron/Local Storage/leveldb/000001.log"
+oc_run -- true >/dev/null
+[[ "$(cat "$O/profile/openchamber-electron/Local Storage/leveldb/000001.log")" == OLD_STATE \
+   && ! -e "$O/profile/openchamber-electron/SingletonLock" \
+   && ! -e "$O/profile/openchamber-electron/run/server.sock" ]] \
+  && ok "the first run copies the previous default Electron profile over the blank one, without its single-instance or socket files" \
+  || nope "the first run copies the previous default Electron profile over the blank one, without its single-instance or socket files" \
+       "$(find "$O/profile/openchamber-electron" -maxdepth 3 | head -10)"
+echo LATE_STATE > "$O/xdg/OpenChamber/late-file"
+oc_run -- true >/dev/null
+[[ ! -e "$O/profile/openchamber-electron/late-file" ]] \
+  && ok "the copy happens only once" \
+  || nope "the copy happens only once" "$(ls "$O/profile/openchamber-electron")"
+# While a live instance holds the profile, the copy waits.
+rm -rf "$O/profile"
+mkdir -p "$O/profile/openchamber-electron"
+sleep 30 & live=$!
+ln -s "$(hostname)-$live" "$O/profile/openchamber-electron/SingletonLock"
+out=$(oc_run -- true)
+[[ ! -e "$O/profile/openchamber-electron/Local Storage" && "$out" == *"in use"* ]] \
+  && ok "a live instance delays the copy" \
+  || nope "a live instance delays the copy" "$out"
+kill "$live" 2>/dev/null
+wait "$live" 2>/dev/null
+rm -f "$O/profile/openchamber-electron/SingletonLock"
+oc_run -- true >/dev/null
+[[ -e "$O/profile/openchamber-electron/Local Storage/leveldb/000001.log" ]] \
+  && ok "after the instance ends the copy runs" \
+  || nope "after the instance ends the copy runs" "$(ls "$O/profile/openchamber-electron")"
 touch "$O/hide-config"
 out=$(oc_run -- bash -c 'echo command-ran'); st=$?
 [[ $st -ne 0 && "$out" == *"does not load $O/oc/opencode.json"* && "$out" != *command-ran* ]] \
@@ -823,7 +974,7 @@ if command -v script >/dev/null 2>&1; then
     && ok "a program on PATH is used; no package manager is called" \
     || nope "a program on PATH is used; no package manager is called" "$out; calls: $(cat "$T/calls")"
 else
-  skip "lib/agent-install" "the command script is not installed"
+  nope "lib/agent-install" "the command script is not installed"
 fi
 echo
 
@@ -1148,9 +1299,9 @@ printf '%s\n' '.agentsdeny' > "$D/.agentsdeny"
 expect "klod = yes stops when .agentsdeny does not list .agentrc" 1 \
   "does not list .agentrc" "$D" $'command = true'
 if [[ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" != Y ]]; then
-  skip "agent under klod" "AppArmor is not active"
+  nope "agent under klod" "AppArmor is not active"
 elif ! sudo -n true 2>/dev/null; then
-  skip "agent under klod" "sudo needs a password; run sudo -v first"
+  nope "agent under klod" "sudo needs a password; run sudo -v first"
 else
   printf '%s\n' '.agentrc' '.agentsdeny' 'secret.txt' > "$D/.agentsdeny"
   out=$(run_agent "$D" $'command = bash -c\nklod = yes' \
@@ -1162,9 +1313,9 @@ else
     || nope "listed files are blocked inside" "$out"
   try_docker='socat -T2 - UNIX-CONNECT:/run/docker.sock </dev/null >/dev/null 2>&1; echo "conn=$?"'
   if [[ " $(id -Gn) " != *" docker "* ]]; then
-    skip "docker = no under klod" "this user is not in the group docker"
+    nope "docker = no under klod" "this user is not in the group docker"
   elif [[ ! -S /run/docker.sock ]] || ! command -v socat >/dev/null 2>&1; then
-    skip "docker = no under klod" "/run/docker.sock is absent or socat is not installed"
+    nope "docker = no under klod" "/run/docker.sock is absent or socat is not installed"
   else
     out=$(run_agent "$D" $'command = bash -c\nklod = yes' "$try_docker" | tail -n 1)
     [[ "$out" == conn=0 ]] \
@@ -1195,6 +1346,27 @@ else
   [[ "$out" == 0 ]] \
     && ok "under klod the command deletes a startup prompt item" \
     || nope "under klod the command deletes a startup prompt item" "$out"
+
+  # Federation: every member's .agentsdeny applies inside the sandbox, and
+  # the federation file itself is denied.
+  FD=$(new_fixture)
+  mkdir -p "$FD/primary" "$FD/peer"
+  printf 'member = primary\nmember = peer\n' > "$FD/.agentfederation"
+  printf 'PEER_SECRET_MARKER_FED\n' > "$FD/peer/secret.txt"
+  printf 'PRIMARY_SECRET_MARKER_FED\n' > "$FD/primary/secret.txt"
+  printf '.agentrc\n.agentsdeny\nsecret.txt\n' > "$FD/primary/.agentsdeny"
+  cat > "$FD/peer/.agentrc" <<'EOF'
+[common]
+federation = ../.agentfederation
+command = true
+klod = yes
+EOF
+  printf '.agentrc\n.agentsdeny\nsecret.txt\n' > "$FD/peer/.agentsdeny"
+  out=$(run_agent "$FD/primary" $'command = bash -c\nklod = yes\nfederation = ../.agentfederation' \
+    "printf 'p='; cat secret.txt 2>/dev/null; printf 'q='; cat '$FD/peer/secret.txt' 2>/dev/null; printf 'f='; cat '$FD/.agentfederation' 2>/dev/null; echo end" | tail -n 1)
+  [[ "$out" == "p=q=f=end" ]] \
+    && ok "federation blocks the primary's and peer's secrets and the federation file inside" \
+    || nope "federation blocks the primary's and peer's secrets and the federation file inside" "$out"
 fi
 expect "git = read with klod = no stops" 1 "git = read needs klod = yes" \
   "$D" $'command = true\nklod = no\ngit = read'
@@ -1287,7 +1459,7 @@ ar -- true 2>/dev/null
 echo
 
 echo "============================================"
-echo "PASS: $PASS   FAIL: $FAIL   SKIP: $SKIP"
+echo "PASS: $PASS   FAIL: $FAIL"
 if (( FAIL > 0 )); then
   printf 'Failed:\n'
   printf '  - %s\n' "${FAILED_NAMES[@]}"

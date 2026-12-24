@@ -743,6 +743,55 @@ out=$("$KLOD" --exec-grant test/x=git-write 2>&1); rc=$?
   && ok "a removed option stops as unknown" || nope "a removed option stops as unknown" "exit $rc: $out"
 echo
 
+# --federation <project-dir>: another project's .agentsdeny entries are added,
+# resolved against that project's directory, in the same rule groups.
+echo "federation:"
+D=$(new_fixture)
+P=$(new_fixture)
+X=$(new_fixture)
+printf 'PRIMARY_FEDERATION_MARKER\n' > "$D/primary.env"
+printf '.env\nsub/peer.env\n' > "$P/.agentsdeny"
+mkdir -p "$P/sub"
+printf 'PEER_FEDERATION_MARKER\n' > "$P/.env"
+printf 'PEER_SUB_MARKER\n' > "$P/sub/peer.env"
+prof=$("$KLOD" --federation "$P" --print-profile "$D" 2>&1)
+[[ "$prof" == *"deny \"$D/primary.env{,/,/**}\" "* \
+   && "$prof" == *"deny \"$P/.env{,/,/**}\" "* \
+   && "$prof" == *"deny \"$P/sub/peer.env{,/,/**}\" "* ]] \
+  && ok "--federation adds the peer's entries relative to the peer directory" \
+  || nope "--federation adds the peer's entries relative to the peer directory" "$prof"
+
+printf 'agent-only: peer.token\n' >> "$P/.agentsdeny"
+printf 'PEER_AGENT_ONLY_MARKER\n' > "$P/peer.token"
+prof=$("$KLOD" --federation "$P" --print-profile "$D" 2>&1)
+prof_layer=$("$KLOD" --exec-layer /usr/bin/bash=agent-only --federation "$P" --print-profile "$D" 2>&1)
+[[ "$prof" != *"$P/peer.token"* && "$prof_layer" == *"deny \"$P/peer.token{,/,/**}\" "* ]] \
+  && ok "--federation keeps a peer's agent-only entry out of the sandbox profile and in the layer" \
+  || nope "--federation keeps a peer's agent-only entry out of the sandbox profile and in the layer" "$prof_layer"
+
+prof=$("$KLOD" --federation "$D" --federation "$P" --federation "$P" --print-profile "$D" 2>&1)
+[[ "$prof" == *"deny \"$P/.env{,/,/**}\" "* ]] \
+  && ok "--federation ignores the primary project and duplicates" \
+  || nope "--federation ignores the primary project and duplicates" "$prof"
+
+out=$("$KLOD" --federation "$X/nope" --print-profile "$D" 2>&1); rc=$?
+[[ $rc == 1 && "$out" == *"no such directory"* ]] \
+  && ok "--federation with a missing directory stops" \
+  || nope "--federation with a missing directory stops" "exit $rc: $out"
+mkdir "$X/empty"
+out=$("$KLOD" --federation "$X/empty" --print-profile "$D" 2>&1); rc=$?
+[[ $rc == 1 && "$out" == *"no readable .agentsdeny"* ]] \
+  && ok "--federation without a peer .agentsdeny stops" \
+  || nope "--federation without a peer .agentsdeny stops" "exit $rc: $out"
+
+out=$("$KLOD" --federation "$P" --run "$D" -- bash -c \
+  "printf 'p='; cat primary.env 2>/dev/null; printf 'q='; cat '$P/.env' 2>/dev/null; echo end" 2>&1)
+[[ "$out" == *"p=q=end"* && "$out" != *PRIMARY_FEDERATION_MARKER* \
+   && "$out" != *PEER_FEDERATION_MARKER* ]] \
+  && ok "--federation blocks the primary's and the peer's listed files inside" \
+  || nope "--federation blocks the primary's and the peer's listed files inside" "LEAKED or did not run: $out"
+echo
+
 # ptrace: a process inside has ptrace access only to processes of the same
 # sandbox, so it cannot read the environment of a process outside.
 echo "ptrace:"

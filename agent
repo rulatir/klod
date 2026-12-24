@@ -1,6 +1,8 @@
 #!/bin/bash
-# agent [<profile>] [-- <args>...]     (.agentrc with sections)
-# agent [<args>...]                    (.agentrc without sections)
+# agent [--federation <file>] [--no-federation] [<profile>] [-- <args>...]
+#                                                        (.agentrc with sections)
+# agent [--federation <file>] [--no-federation] [<args>...]
+#                                                        (.agentrc without sections)
 #
 # Starts the agent UI configured in ./.agentrc. agent runs the provisioners
 # that .agentrc lists, in order, then klod --run (unless klod = no), then the
@@ -41,6 +43,19 @@
 # .agentsdeny: a process inside the sandbox that can write either file can
 # turn the sandbox off for the next run.
 #
+# Federation: federation = <file> in .agentrc joins the federation defined
+# by <file>. The file lists member project directories, one "member = <dir>"
+# per line, relative to the file's directory. Every member's .agentsdeny is
+# merged into the sandbox (klod --federation), with that member's entries
+# resolved against its own directory. The primary project (the directory of
+# .agentrc) must be listed in the federation, or agent stops. Other member
+# entries that point to a missing directory, a directory without .agentrc,
+# an .agentrc that does not subscribe to the federation, or a directory
+# without .agentsdeny produce a warning and are ignored. The federation file
+# itself is denied inside the sandbox. A section's federation key replaces
+# the inherited one. --federation <file> overrides the configured file for
+# one run; --no-federation ignores federation. Federation needs klod = yes.
+#
 # agent exports AGENT_PROFILE (the state name: .agentrc's state, default
 # the current directory's name) and AGENT_PROFILE_DIR
 # ($XDG_CONFIG_HOME/claude-agent/profiles/<profile>, created by agent).
@@ -73,6 +88,25 @@ RC="$PWD/.agentrc"
 HAVE_RC=no
 [[ -f "$RC" ]] && HAVE_RC=yes
 
+CLI_FEDERATION=""
+CLI_NO_FEDERATION=no
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --federation)
+      [[ -n "${2:-}" ]] || die "--federation needs a federation file"
+      CLI_FEDERATION="$2"; shift 2 ;;
+    --federation=*)
+      CLI_FEDERATION="${1#*=}"
+      [[ -n "$CLI_FEDERATION" ]] || die "--federation needs a federation file"
+      shift ;;
+    --no-federation) CLI_NO_FEDERATION=yes; shift ;;
+    --) break ;;
+    *) break ;;
+  esac
+done
+[[ -z "$CLI_FEDERATION" || "$CLI_NO_FEDERATION" == no ]] \
+  || die "--federation and --no-federation cannot be combined"
+
 # expand_entry <entry>
 # Same rules as klod's expand_entry: writes <entry> to EXPANDED with a leading
 # "~" or "~/" replaced by $HOME and each $NAME or ${NAME} replaced by the
@@ -81,9 +115,10 @@ HAVE_RC=no
 # is unset.
 expand_entry() {
   local rest="$1" re='^\{([A-Za-z_][A-Za-z0-9_]*)\}(.*)$|^([A-Za-z_][A-Za-z0-9_]*)(.*)$'
-  local name
+  local name tilde
+  printf -v tilde '\176'
   EXPANDED=""
-  if [[ "$rest" == "~" || "$rest" == "~/"* ]]; then
+  if [[ "$rest" == "$tilde" || "$rest" == "$tilde/"* ]]; then
     rest="$HOME${rest:1}"
   fi
   while [[ "$rest" == *'$'* ]]; do
@@ -109,10 +144,110 @@ expand_or_die() {
   expand_entry "$2" || die ".agentrc:$1: variable $UNSET_NAME is unset"
 }
 
+# agentrc_subscribes_federation <project-dir> <federation-file>: succeeds
+# when at least one profile of <project-dir>/.agentrc resolves its federation
+# key to <federation-file>. The peer file is read tolerantly: a malformed
+# profile is simply not a subscription.
+agentrc_subscribes_federation() {
+  local dir="$1" target="$2" rc="$1/.agentrc"
+  [[ -f "$rc" && -r "$rc" ]] || return 1
+  local -a l_sec=() l_key=() l_val=() sections=()
+  local -A sec_parent=() sec_seen=()
+  local has_sections=no section="" line lineno=0 secname par
+  local i s prof count found fed candidate
+  local -a chain=()
+  local -A visited=()
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    lineno=$((lineno + 1))
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" || "$line" == '#'* ]] && continue
+    if [[ "$line" =~ ^\[[[:space:]]*([^]:[:space:]]+)[[:space:]]*(:[[:space:]]*([^][:space:]]+)[[:space:]]*)?\]$ ]]; then
+      secname="${BASH_REMATCH[1]}"
+      par="${BASH_REMATCH[3]}"
+      [[ "$secname" =~ $NAME_RE ]] || return 1
+      [[ -z "$par" || "$par" =~ $NAME_RE ]] || return 1
+      [[ -z "${sec_seen[$secname]:-}" ]] || return 1
+      [[ "$secname" != agent || -z "$par" ]] || return 1
+      [[ "$has_sections" == yes || ${#l_sec[@]} -eq 0 ]] || return 1
+      has_sections=yes
+      sec_seen[$secname]=1
+      sec_parent[$secname]="$par"
+      sections+=("$secname")
+      section="$secname"
+      continue
+    fi
+    if [[ "$line" =~ ^provision:[[:space:]]*(.*)$ ]]; then
+      l_sec+=("$section") l_key+=(provision) l_val+=("")
+      continue
+    fi
+    if [[ "$line" =~ ^([A-Za-z0-9_.-]+)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+      l_sec+=("$section") l_key+=("${BASH_REMATCH[1]}") l_val+=("${BASH_REMATCH[2]}")
+      continue
+    fi
+    return 1
+  done < "$rc"
+
+  if [[ "$has_sections" == no ]]; then
+    found=0
+    fed=""
+    for i in "${!l_sec[@]}"; do
+      [[ "${l_key[$i]}" == federation ]] || continue
+      (( found == 0 )) || return 1
+      found=1
+      fed="${l_val[$i]}"
+    done
+    (( found == 1 )) || return 1
+    expand_entry "$fed" || return 1
+    [[ -n "$EXPANDED" ]] || return 1
+    if [[ "$EXPANDED" == /* ]]; then candidate="$EXPANDED"; else candidate="$dir/$EXPANDED"; fi
+    [[ "$(realpath -m -- "$candidate")" == "$target" ]]
+    return
+  fi
+
+  for prof in "${sections[@]}"; do
+    [[ "$prof" == agent ]] && continue
+    chain=()
+    visited=()
+    s="$prof"
+    local bad=no
+    while [[ -n "$s" ]]; do
+      if [[ -n "${visited[$s]:-}" || -z "${sec_seen[$s]:-}" || "$s" == agent ]]; then
+        bad=yes
+        break
+      fi
+      visited[$s]=1
+      chain=("$s" "${chain[@]}")
+      s="${sec_parent[$s]}"
+    done
+    # A broken parent chain invalidates this profile only.
+    [[ "$bad" == no ]] || continue
+    found=0
+    fed=""
+    for s in "${chain[@]}"; do
+      count=0
+      for i in "${!l_sec[@]}"; do
+        [[ "${l_sec[$i]}" == "$s" && "${l_key[$i]}" == federation ]] || continue
+        count=$((count + 1))
+        fed="${l_val[$i]}"
+      done
+      (( count <= 1 )) || { found=-1; break; }
+      (( count == 1 )) && found=1
+    done
+    (( found == 1 )) || continue
+    expand_entry "$fed" || continue
+    [[ -n "$EXPANDED" ]] || continue
+    if [[ "$EXPANDED" == /* ]]; then candidate="$EXPANDED"; else candidate="$dir/$EXPANDED"; fi
+    [[ "$(realpath -m -- "$candidate")" == "$target" ]] && return 0
+  done
+  return 1
+}
+
 COMMAND=()
 USE_KLOD=yes
 USE_DOCKER=yes
-USE_GIT=write
+USE_GIT="write"
 UI=claude-desktop
 PROFILE="${PWD##*/}"
 PROFILE="${PROFILE//[^A-Za-z0-9_-]/_}"
@@ -121,6 +256,7 @@ SETTING_PROV=()
 SETTING_ARG=()
 ENV_SET=()
 RESTRICT_EXEC=()
+FEDERATION_CONFIG=""
 
 # Pass 1: read .agentrc into lines. Each line keeps its number, its section
 # ("" before the first header), its kind (set: "key = value"; edit:
@@ -360,6 +496,12 @@ apply_key() {
       [[ "$value" == /* ]] || die ".agentrc:$lineno: restrict-exec needs an absolute path"
       RESTRICT_EXEC+=("$value")
       ;;
+    federation)
+      [[ -n "$value" ]] || die ".agentrc:$lineno: federation needs a file"
+      expand_or_die "$lineno" "$value"
+      [[ -n "$EXPANDED" ]] || die ".agentrc:$lineno: federation needs a file"
+      FEDERATION_CONFIG="$EXPANDED"
+      ;;
     env.*)
       name="${key#env.}"
       [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die ".agentrc:$lineno: invalid variable name $name"
@@ -427,22 +569,133 @@ for prov in "${SETTING_PROV[@]}"; do
     || die ".agentrc has settings for $prov, which provision does not list"
 done
 
+# Federation: the selected profile (or --federation) names a federation
+# manifest. The primary project must be a member; other entries are read
+# permissively, with a warning when they do not lead to a subscribed member.
+PRIMARY_DIR=$(realpath -e -- "$PWD") || die "cannot resolve project directory $PWD"
+FEDERATION_PATH=""
+FEDERATION_PEERS=()
+FEDERATION_LISTED=()
+if [[ "$CLI_NO_FEDERATION" == no ]]; then
+  if [[ -n "$CLI_FEDERATION" ]]; then
+    if ! expand_entry "$CLI_FEDERATION"; then
+      die "federation file $CLI_FEDERATION: variable $UNSET_NAME is unset"
+    fi
+    fed_raw="$EXPANDED"
+  else
+    fed_raw="$FEDERATION_CONFIG"
+  fi
+  if [[ -n "$fed_raw" ]]; then
+    [[ "$USE_KLOD" == yes ]] || die ".agentrc: federation needs klod = yes"
+    FEDERATION_PATH=$(realpath -m -- "$fed_raw") \
+      || die "cannot resolve federation file $fed_raw"
+    [[ -f "$FEDERATION_PATH" && -r "$FEDERATION_PATH" ]] \
+      || die "federation file $FEDERATION_PATH is not readable"
+    fed_dir="${FEDERATION_PATH%/*}"
+    [[ -n "$fed_dir" ]] || fed_dir=/
+    fed_lineno=0
+    while IFS= read -r fed_line || [[ -n "$fed_line" ]]; do
+      fed_lineno=$((fed_lineno + 1))
+      fed_line="${fed_line#"${fed_line%%[![:space:]]*}"}"
+      fed_line="${fed_line%"${fed_line##*[![:space:]]}"}"
+      [[ -z "$fed_line" || "$fed_line" == '#'* ]] && continue
+      if [[ "$fed_line" =~ ^member[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+        member="${BASH_REMATCH[1]}"
+        [[ -n "$member" ]] \
+          || die "federation $FEDERATION_PATH:$fed_lineno: member needs a project directory"
+        if ! expand_entry "$member"; then
+          echo "agent: warning: federation $FEDERATION_PATH: member $member: variable $UNSET_NAME is unset; ignored" >&2
+          continue
+        fi
+        member="$EXPANDED"
+        if [[ "$member" == /* ]]; then
+          candidate="$member"
+        else
+          candidate="$fed_dir/$member"
+        fi
+        candidate=$(realpath -m -- "$candidate") \
+          || die "federation $FEDERATION_PATH:$fed_lineno: cannot resolve member $member"
+        duplicate=no
+        for seen_root in "${FEDERATION_LISTED[@]}"; do
+          [[ "$seen_root" == "$candidate" ]] && { duplicate=yes; break; }
+        done
+        [[ "$duplicate" == yes ]] && continue
+        FEDERATION_LISTED+=("$candidate")
+        # The primary's own subscription is the selected profile or the
+        # explicit --federation override; its missing .agentsdeny is allowed.
+        [[ "$candidate" == "$PRIMARY_DIR" ]] && continue
+        if [[ ! -d "$candidate" ]]; then
+          if [[ -e "$candidate" ]]; then
+            echo "agent: warning: federation $FEDERATION_PATH: member $member: not a directory; ignored" >&2
+          else
+            echo "agent: warning: federation $FEDERATION_PATH: member $member: no such directory; ignored" >&2
+          fi
+          continue
+        fi
+        if [[ ! -f "$candidate/.agentrc" || ! -r "$candidate/.agentrc" ]]; then
+          echo "agent: warning: federation $FEDERATION_PATH: member $member: no .agentrc; ignored" >&2
+          continue
+        fi
+        if ! agentrc_subscribes_federation "$candidate" "$FEDERATION_PATH"; then
+          echo "agent: warning: federation $FEDERATION_PATH: member $member: .agentrc does not subscribe to this federation; ignored" >&2
+          continue
+        fi
+        if [[ ! -f "$candidate/.agentsdeny" || ! -r "$candidate/.agentsdeny" ]]; then
+          echo "agent: warning: federation $FEDERATION_PATH: member $member: no .agentsdeny; ignored" >&2
+          continue
+        fi
+        FEDERATION_PEERS+=("$candidate")
+      else
+        die "federation $FEDERATION_PATH:$fed_lineno: expected 'member = <project-dir>'"
+      fi
+    done < "$FEDERATION_PATH"
+    primary_listed=no
+    for seen_root in "${FEDERATION_LISTED[@]}"; do
+      [[ "$seen_root" == "$PRIMARY_DIR" ]] && { primary_listed=yes; break; }
+    done
+    if [[ "$primary_listed" != yes ]]; then
+      echo "agent: $PRIMARY_DIR is not a member of federation $FEDERATION_PATH" >&2
+      echo "agent: members: ${FEDERATION_LISTED[*]:-(none)}" >&2
+      exit 1
+    fi
+  fi
+fi
+
 # klod denies each listed path as "<resolved path>{,/,/**}". A path with
 # characters that klod escapes does not match here, and agent stops.
 if [[ "$USE_KLOD" == yes ]]; then
-  profile=$("$KLOD" --print-profile "$PWD") || die "klod --print-profile failed"
+  KLOD_PROFILE_ARGS=()
+  for p in "${FEDERATION_PEERS[@]}"; do
+    KLOD_PROFILE_ARGS+=(--federation "$p")
+  done
+  [[ -z "$FEDERATION_PATH" ]] || KLOD_PROFILE_ARGS+=(--deny "$FEDERATION_PATH")
+  profile=$("$KLOD" "${KLOD_PROFILE_ARGS[@]}" --print-profile "$PWD") \
+    || die "klod --print-profile failed"
   for f in .agentrc .agentsdeny; do
     resolved=$(realpath -m -- "$PWD/$f")
     [[ "$profile" == *"deny \"$resolved{,/,/**}\" "* ]] \
       || die ".agentsdeny does not list $f; add it, or the sandbox can rewrite it"
   done
+  for p in "${FEDERATION_PEERS[@]}"; do
+    for f in .agentrc .agentsdeny; do
+      resolved=$(realpath -m -- "$p/$f")
+      [[ "$profile" == *"deny \"$resolved{,/,/**}\" "* ]] \
+        || die "federation member $p: .agentsdeny does not list $f; add it, or the sandbox can rewrite it"
+    done
+  done
+  if [[ -n "$FEDERATION_PATH" ]]; then
+    resolved=$(realpath -m -- "$FEDERATION_PATH")
+    [[ "$profile" == *"deny \"$resolved{,/,/**}\" "* ]] \
+      || die "federation file $FEDERATION_PATH is not denied; add it, or the sandbox can rewrite it"
+  fi
 fi
 
 # Per-profile state for provisioners and the command: one directory per
 # profile under $XDG_CONFIG_HOME/claude-agent/profiles.
 [[ -n "$PROFILE" ]] || die "no state name; set state in .agentrc"
 AGENT_PROFILE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-agent/profiles/$PROFILE"
-mkdir -p -m 700 "$AGENT_PROFILE_DIR"
+mkdir -p -- "$AGENT_PROFILE_DIR"
+chmod 700 -- "$AGENT_PROFILE_DIR"
 export AGENT_PROFILE="$PROFILE" AGENT_PROFILE_DIR
 export AGENT_UI="$UI" AGENT_RC_PROFILE="$RC_PROFILE"
 
@@ -450,8 +703,8 @@ export AGENT_UI="$UI" AGENT_RC_PROFILE="$RC_PROFILE"
 # $AGENT_PROFILE_DIR/secrets (lib/agent-secret). With klod = yes the
 # directory is denied inside the sandbox (klod --deny).
 AGENT_SECRETS_DIR="$AGENT_PROFILE_DIR/secrets"
-mkdir -p -m 700 "$AGENT_SECRETS_DIR"
-chmod 700 "$AGENT_SECRETS_DIR"
+mkdir -p -- "$AGENT_SECRETS_DIR"
+chmod 700 -- "$AGENT_SECRETS_DIR"
 export AGENT_SECRETS_DIR AGENT_LIB_DIR="$AGENT_HOME/lib"
 
 # Startup prompt: one directory per run. A provisioner adds an item by
@@ -465,7 +718,8 @@ export AGENT_SECRETS_DIR AGENT_LIB_DIR="$AGENT_HOME/lib"
 # directories there whose PID no longer runs.
 run_dir() {
   local base="$XDG_RUNTIME_DIR/$1" d pid
-  mkdir -p -m 700 "$base"
+  mkdir -p -- "$base"
+  chmod 700 -- "$base"
   for d in "$base"/*/; do
     pid="${d%/}"
     pid="${pid##*/}"
@@ -534,10 +788,14 @@ if [[ "$USE_KLOD" == yes ]]; then
   # git = read applies to the layers when restrict-exec names where the
   # restriction goes; the sandbox profile then keeps write access.
   [[ "$USE_GIT" == write || ${#RESTRICT_EXEC[@]} -gt 0 ]] || CHAIN+=(--git-read-only)
+  for p in "${FEDERATION_PEERS[@]}"; do
+    CHAIN+=(--federation "$p")
+  done
+  [[ -z "$FEDERATION_PATH" ]] || CHAIN+=(--deny "$FEDERATION_PATH")
   CHAIN+=(--deny "$AGENT_SECRETS_DIR")
   CHAIN+=(--run "$PWD" --)
 fi
 CHAIN+=("${COMMAND[@]}" "$@")
 
-echo "agent: ${RC_PROFILE:+profile: $RC_PROFILE; }ui: $UI; state: $PROFILE; provision: ${PROVISION[*]:-none}; klod: $USE_KLOD; docker: $USE_DOCKER; git: $USE_GIT; restrict-exec: ${RESTRICT_EXEC[*]:-none}; command: ${COMMAND[*]} $*" >&2
+echo "agent: ${RC_PROFILE:+profile: $RC_PROFILE; }ui: $UI; state: $PROFILE; provision: ${PROVISION[*]:-none}; klod: $USE_KLOD; docker: $USE_DOCKER; git: $USE_GIT; restrict-exec: ${RESTRICT_EXEC[*]:-none}; federation: ${FEDERATION_PATH:-none}; federation-members: ${FEDERATION_PEERS[*]:-none}; command: ${COMMAND[*]} $*" >&2
 exec "${CHAIN[@]}"

@@ -289,6 +289,7 @@ existing `.agentrc`.
 | `klod` | `yes` or `no` | `yes` |
 | `docker` | `yes` or `no`. With `no`, no process started by the command reaches the Docker daemon: `agent` passes `--no-docker` to klod, which starts the sandbox without the group `docker`. Needs `klod = yes`. | `yes` |
 | `git` | `read` or `write`. With `read`, no process started by the command changes the Git repository of the current directory (commits, index, branches, config); commands that read it work. `agent` passes `--git-read-only` to klod, which denies writing under the repository's Git directory. Needs `klod = yes`. | `write` |
+| `federation` | path to a federation manifest; the primary project must be a member (see "Federation") | none |
 | `provision` | provisioner names, split on whitespace, run in order | none |
 | `<provisioner>.<key>` | setting passed to that provisioner as `--<key>=<value>` | none |
 | `env.<NAME>` | exported to the provisioners and the command | none |
@@ -466,6 +467,48 @@ Design:
    today for `claude-desktop`. `claude-desktop` and `artifact-reader` are
    listed only in `[claude]`. `aws`, `gh`, `phorge` and `last-window` do not
    depend on the program.
+
+## Federation
+
+A federation is a set of project directories whose `.agentsdeny` files all
+apply to one sandbox. The federation is defined separately from every
+member, and a project joins it through its `.agentrc`.
+
+The federation manifest (`member = <project-dir>` lines, relative to the
+manifest's directory, `#` comments allowed) is named by the selected profile's
+`federation = <file>` (relative to `.agentrc`'s directory). `agent` resolves
+the selected profile first, then the manifest. Values in `.agentrc`, the
+manifest and each `.agentsdeny` expand a leading `~` and `$NAME`; symlinks are
+resolved with `realpath` for the manifest, every member and every deny entry.
+Starting `agent` in any member loads the whole federation:
+
+- The primary project (the directory of `.agentrc`) must be listed in the
+  manifest. If it is not, `agent` stops with an error and lists the members.
+- Every listed member that exists, has an `.agentrc` that subscribes to this
+  manifest, and has a readable `.agentsdeny` contributes its `.agentsdeny`
+  entries. Each entry is resolved against that member's directory, and
+  `agent-only:` entries keep their group. No member can remove another
+  member's rule.
+- A member entry that points to a nonexistent directory, a non-directory, a
+  directory without `.agentrc`, an `.agentrc` with no profile that resolves
+  `federation` to this manifest, or a directory without `.agentsdeny` produces
+  a warning on stderr and is ignored. The run continues with the remaining
+  members.
+- A member subscribes when at least one profile in its `.agentrc`, after
+  inheritance and expansion, resolves `federation` to the same manifest.
+- Federation is not transitive: a member's `.agentrc` is read only to check
+  its subscription, never for settings, provisioners or another federation.
+- The manifest is denied inside the sandbox automatically. The control files
+  (`.agentrc`, `.agentsdeny`) of active members are checked to be denied by
+  the merged profile.
+- `agent --federation <file>` overrides the configured manifest for one run;
+  `agent --no-federation` ignores the configured federation. Both are checked
+  as the resolved manifest above.
+
+`agent` passes the active peer directories to `klod` as `--federation <dir>`
+(a repeatable plumbing option). `klod` merges their `.agentsdeny` files with
+the primary project's into the same `deny-list` and `agent-only` groups before
+it writes the AppArmor profile.
 
 ## Chain
 

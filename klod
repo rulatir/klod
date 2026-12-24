@@ -1,5 +1,5 @@
 #!/bin/bash
-# klod [--no-docker] [--git-read-only] [--deny <path>]... [--exec-layer <exe>[=<group>[,<group>]...]]... [project-dir]
+# klod [--no-docker] [--git-read-only] [--deny <path>]... [--exec-layer <exe>[=<group>[,<group>]...]]... [--federation <project-dir>]... [project-dir]
 # klod [same options] --run [project-dir] -- <command> [args...]
 # klod --init
 #
@@ -62,6 +62,14 @@
 # per option. The layer profile has no change_profile rule and no ptrace
 # access to the sandbox profile.
 #
+# --federation <project-dir> adds the entries of another project's
+# .agentsdeny to the same rule groups, each entry resolved against that
+# project's directory. The primary project's .agentsdeny is read as before.
+# The option may appear more than once; duplicates and the primary project
+# are ignored. A federated directory must exist and contain a readable
+# .agentsdeny. agent resolves the federation file and passes these roots to
+# klod; klod itself only merges the files.
+#
 # A layer stacks instead of switching to a nested profile because bwrap
 # sets no_new_privs, and the kernel then refuses every profile transition
 # that would drop a confining profile, however strict the target is. The
@@ -89,6 +97,7 @@ NO_DOCKER=no
 GIT_READ_ONLY=no
 EXTRA_DENY=()
 EXEC_LAYERS=()
+FEDERATION_DIRS=()
 while :; do
   case "$1" in
     --no-docker) NO_DOCKER=yes; shift ;;
@@ -99,6 +108,9 @@ while :; do
     --exec-layer)
       [[ -n "${2:-}" && "$2" != -* ]] || { echo "klod: --exec-layer needs <exe>[=<group>[,<group>]...]" >&2; exit 2; }
       EXEC_LAYERS+=("$2"); shift 2 ;;
+    --federation)
+      [[ -n "${2:-}" && "$2" != -* ]] || { echo "klod: --federation needs a project directory" >&2; exit 2; }
+      FEDERATION_DIRS+=("$2"); shift 2 ;;
     --run|--print-profile|--init|--) break ;;
     --*) echo "klod: unknown option $1" >&2; exit 2 ;;
     *) break ;;
@@ -156,9 +168,10 @@ AGENT_ONLY_PATHS=()
 # when a referenced variable is unset.
 expand_entry() {
   local rest="$1" re='^\{([A-Za-z_][A-Za-z0-9_]*)\}(.*)$|^([A-Za-z_][A-Za-z0-9_]*)(.*)$'
-  local name
+  local name tilde
+  printf -v tilde '\176'
   EXPANDED=""
-  if [[ "$rest" == "~" || "$rest" == "~/"* ]]; then
+  if [[ "$rest" == "$tilde" || "$rest" == "$tilde/"* ]]; then
     rest="$HOME${rest:1}"
   fi
   while [[ "$rest" == *'$'* ]]; do
@@ -179,8 +192,12 @@ expand_entry() {
   EXPANDED+="$rest"
 }
 
-if [[ -f "$SECRETS_FILES" ]]; then
-  while IFS= read -r entry; do
+# read_agentsdeny <root> <file>: adds the entries of <file> to DENY_PATHS and
+# AGENT_ONLY_PATHS, resolving relative entries against <root>.
+read_agentsdeny() {
+  local root="$1" file="$2" entry group target resolved
+  [[ -f "$file" ]] || return 0
+  while IFS= read -r entry || [[ -n "$entry" ]]; do
     entry="${entry%"${entry##*[![:space:]]}"}"
     [[ -z "$entry" || "$entry" =~ ^# ]] && continue
 
@@ -191,21 +208,21 @@ if [[ -f "$SECRETS_FILES" ]]; then
       group=agent-only
       entry="${entry#agent-only:}"
       entry="${entry#"${entry%%[![:space:]]*}"}"
-      [[ -n "$entry" ]] || die ".agentsdeny: agent-only: needs a path"
+      [[ -n "$entry" ]] || die "$file: agent-only: needs a path"
     fi
 
     # An unset variable would expand to "" and turn "$FOO/secret" into
     # "/secret", so the entry is skipped.
     if ! expand_entry "$entry"; then
-      echo "Warning: .agentsdeny entry uses unset variable $UNSET_NAME, not denied: $entry" >&2
+      echo "Warning: $file entry uses unset variable $UNSET_NAME, not denied: $entry" >&2
       continue
     fi
     entry="$EXPANDED"
 
-    if [[ "$entry" = /* ]]; then
+    if [[ "$entry" == /* ]]; then
       target="$entry"
     else
-      target="$PROJECT_DIR/$entry"
+      target="$root/$entry"
     fi
 
     # AppArmor matches the path after symlinks are resolved, so the rule
@@ -217,8 +234,25 @@ if [[ -f "$SECRETS_FILES" ]]; then
     else
       [[ " ${DENY_PATHS[*]} " == *" $resolved "* ]] || DENY_PATHS+=("$resolved")
     fi
-  done < "$SECRETS_FILES"
-fi
+  done < "$file"
+}
+
+# --federation roots: each must be an existing directory with a readable
+# .agentsdeny. The primary project and duplicates are ignored.
+FEDERATION_ROOTS=()
+for p in "${FEDERATION_DIRS[@]}"; do
+  root_dir=$(realpath -e -- "$p" 2>/dev/null) || die "--federation $p: no such directory"
+  [[ -d "$root_dir" ]] || die "--federation $p: not a directory"
+  [[ -f "$root_dir/.agentsdeny" && -r "$root_dir/.agentsdeny" ]] \
+    || die "--federation $p: no readable .agentsdeny"
+  [[ "$root_dir" == "$PROJECT_DIR" ]] && continue
+  [[ " ${FEDERATION_ROOTS[*]} " == *" $root_dir "* ]] || FEDERATION_ROOTS+=("$root_dir")
+done
+
+read_agentsdeny "$PROJECT_DIR" "$SECRETS_FILES"
+for root_dir in "${FEDERATION_ROOTS[@]}"; do
+  read_agentsdeny "$root_dir" "$root_dir/.agentsdeny"
+done
 
 # --deny <path>: denied like an entry of .agentsdeny.
 for p in "${EXTRA_DENY[@]}"; do
@@ -406,7 +440,8 @@ if [[ $MODE == print ]]; then
 fi
 
 RUNTIME_DIR="${KLOD_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/klod}"
-mkdir -p -m 700 "$RUNTIME_DIR"
+mkdir -p -- "$RUNTIME_DIR"
+chmod 700 -- "$RUNTIME_DIR"
 PROFILE_FILE="$RUNTIME_DIR/$PROFILE_NAME.profile"
 write_profile > "$PROFILE_FILE"
 
@@ -431,7 +466,8 @@ sudo bash -c '
 # Claude inside reaches only a service started inside the same sandbox, which
 # runs with the same masks. A service started outside stays out of reach.
 DAEMON_DIR="/tmp/cc-daemon-$(id -u)"
-mkdir -p -m 700 "$DAEMON_DIR"
+mkdir -p -- "$DAEMON_DIR"
+chmod 700 -- "$DAEMON_DIR"
 BWRAP_ARGS+=(--perms 0700 --tmpfs "$DAEMON_DIR")
 
 # Tells processes inside which project's deny list applies and which profile
