@@ -1,0 +1,22 @@
+# Provision the changeset MCP (wraps PhpStorm's MCP in lib/changelist-mcp-server).
+# PhpStorm: Settings | AI | MCP Server | Copy HTTP Stream Config
+
+[agent]
+default = open
+
+[common]
+klod = yes
+provision = changelist-mcp $ui
+changelist-mcp.phpstorm-url = http://127.0.0.1:64442/stream
+
+[claude : common]
+ui = claude-desktop
+command = claude-desktop --profile klod
+provision: claude-desktop:$ui
+
+[open : common]
+ui = openchamber
+command = ~/projects/klod/lib/openchamber-open openchamber-desktop
+provision: opencode-config:$ui
+env.OPENCHAMBER_DATA_DIR = ~/.config/claude-agent/profiles/klod/openchamber
+env.OPENCODE_BINARY = /usr/bin/opencode
