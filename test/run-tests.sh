@@ -268,13 +268,14 @@ D=$(new_fixture)
 mkdir -p "$D/fakehome"
 printf 'SECRET_HOME\n' > "$D/fakehome/.netrc"
 printf 'SECRET_DOLLAR\n' > "$D/price\$"
-printf '%s\n' '~/.netrc' '$KLOD_T_DIR/apps/cms/.env' '${KLOD_T_DIR}/apps/web/.env' \
+TILDE=$(printf '\176')
+printf '%s\n' "$TILDE/.netrc" '$KLOD_T_DIR/apps/cms/.env' '${KLOD_T_DIR}/apps/web/.env' \
   'price$' '$KLOD_T_UNSET/README.md' '$(touch pwned)' > "$D/.agentsdeny"
 export KLOD_T_DIR="$D"
 unset KLOD_T_UNSET
 run_out=$(HOME="$D/fakehome" run_klod "$D" "cat -- '$D/fakehome/.netrc' apps/cms/.env apps/web/.env 'price\$' README.md")
-[[ "$run_out" != *SECRET_HOME* ]] && ok "~/ entry is blocked" \
-  || nope "~/ entry is blocked" "$run_out"
+[[ "$run_out" != *SECRET_HOME* ]] && ok "tilde entry is blocked" \
+  || nope "tilde entry is blocked" "$run_out"
 [[ "$run_out" != *SECRET_CMS* ]] && ok "\$VAR entry is blocked" \
   || nope "\$VAR entry is blocked" "$run_out"
 [[ "$run_out" != *SECRET_WEB* ]] && ok "\${VAR} entry is blocked" \
@@ -297,7 +298,8 @@ echo "[daemon] private /tmp/cc-daemon-<uid>, KLOD_PROJECT_DIR"
 D=$(new_fixture)
 : > "$D/.agentsdeny"
 DAEMON_DIR="/tmp/cc-daemon-$(id -u)"
-mkdir -p -m 700 "$DAEMON_DIR"
+mkdir -p -- "$DAEMON_DIR"
+chmod 700 -- "$DAEMON_DIR"
 OUTSIDE_SOCK="$DAEMON_DIR/klod-test-outside-$$"
 INSIDE_SOCK="$DAEMON_DIR/klod-test-inside-$$"
 : > "$OUTSIDE_SOCK"
@@ -426,7 +428,8 @@ else
   # Inside the sandbox every supplementary group has the id of "nobody", so
   # the test counts the groups: one fewer than this shell has.
   out=$("$KLOD" --run "$D" -- bash -c 'set -- $(grep "^Groups:" /proc/self/status); echo "groups=$(( $# - 1 ))"' 2>/dev/null)
-  here=$(set -- $(grep "^Groups:" /proc/self/status); echo $(( $# - 1 )))
+  read -ra groups < <(grep "^Groups:" /proc/self/status)
+  here=$(( ${#groups[@]} - 1 ))
   [[ "$out" == "groups=$(( here - 1 ))" ]] \
     && ok "the sandbox runs without the socket's group and keeps the other groups" \
     || nope "the sandbox runs without the socket's group and keeps the other groups" "inside: $out, this shell: groups=$here"

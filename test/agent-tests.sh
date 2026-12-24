@@ -440,7 +440,7 @@ XDG_RUNTIME_DIR="$R2" run_agent "$D" $'command = true\nklod = no\nprovision = p3
 out=$(unset XDG_RUNTIME_DIR; run_agent "$D" $'command = bash -c\nklod = no' 'echo "dir=[${AGENT_STARTUP_PROMPT_DIR:-}]"')
 [[ "$out" == *"dir=[]"* ]] && ok "without XDG_RUNTIME_DIR there is no directory and agent still runs" \
   || nope "without XDG_RUNTIME_DIR there is no directory and agent still runs" "$out"
-out=$(AGENT_STARTUP_PROMPT_DIR= "$HOOK" </dev/null 2>&1); st=$?
+out=$(AGENT_STARTUP_PROMPT_DIR='' "$HOOK" </dev/null 2>&1); st=$?
 [[ $st -eq 0 && -z "$out" ]] && ok "outside an agent run the hook prints nothing" \
   || nope "outside an agent run the hook prints nothing" "status $st, output: $out"
 echo
