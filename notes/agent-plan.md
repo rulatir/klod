@@ -637,8 +637,11 @@ client's token and has no route for Dependabot alerts.
 Starts `lib/changelist-mcp-server` outside the sandbox. Its tool
 `move_to_changelist` puts new files under version control (`git add`) and
 moves the changes of the given files into a PhpStorm changelist, while the
-sandbox keeps `.git` read-only. Built 2026-11-25 for the agent project
-only.
+sandbox keeps `.git` read-only. Its tool `unstage_files` runs `git reset`
+(HEAD, or `git rm --cached` when there is no HEAD) on the named files, so a
+staged file can leave the index and the changelist without PhpStorm's
+interactive Rollback Changes dialog; the working tree is never changed.
+Built 2026-11-25 for the agent project only.
 
 Requirements (user, 2026-11-26, higher precedence than the earlier
 agent-project-only design: "THIS MUST FUCKING WORK"):

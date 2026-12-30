@@ -208,9 +208,9 @@ class ServerTests(unittest.TestCase):
         self.phpstorm.httpd.shutdown()
         self.tmp.cleanup()
 
-    def call(self, arguments):
+    def call(self, arguments, tool="move_to_changelist"):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                           "params": {"name": "move_to_changelist", "arguments": arguments}}).encode()
+                           "params": {"name": tool, "arguments": arguments}}).encode()
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}/mcp", data=body, method="POST",
                                      headers={"Content-Type": "application/json",
                                               "Authorization": f"Bearer {KEY}"})
@@ -321,8 +321,75 @@ class ServerTests(unittest.TestCase):
                                      headers={"Content-Type": "application/json",
                                               "Authorization": f"Bearer {KEY}"})
         with urllib.request.urlopen(req, timeout=10) as resp:
-            tool = json.loads(resp.read())["result"]["tools"][0]
-        self.assertIn("projectPath", tool["inputSchema"]["properties"])
+            tools = json.loads(resp.read())["result"]["tools"]
+        names = {t["name"] for t in tools}
+        self.assertEqual(names, {"move_to_changelist", "unstage_files"})
+        for tool in tools:
+            self.assertIn("projectPath", tool["inputSchema"]["properties"])
+
+    def test_unstage_new_file_removes_it_from_index_and_keeps_it(self):
+        self.call({"files": ["src/new.js"], "changeListName": "c"})
+        self.assertTrue(tracked(self.agent_project, "src/new.js"))
+        result = self.call({"files": ["src/new.js"]}, "unstage_files")
+        self.assertFalse(result["isError"], result)
+        self.assertFalse(tracked(self.agent_project, "src/new.js"))
+        with open(os.path.join(self.agent_project, "src", "new.js")) as fh:
+            self.assertEqual(fh.read(), "x\n")
+        self.assertIn("unstaged: src/new.js", result["content"][0]["text"])
+        self.assertEqual(self.phpstorm.calls[-1][0], "invoke_ide_action")
+        self.assertEqual(self.phpstorm.calls[-1][1]["actionId"], "ChangesView.Refresh")
+
+    def test_unstage_modified_file_keeps_the_working_tree(self):
+        git(self.agent_project, "add", "src/old.js")
+        result = self.call({"files": ["src/old.js"]}, "unstage_files")
+        self.assertFalse(result["isError"], result)
+        self.assertIn("unstaged: src/old.js", result["content"][0]["text"])
+        with open(os.path.join(self.agent_project, "src", "old.js")) as fh:
+            self.assertEqual(fh.read(), "2\n")
+        cached = subprocess.run(["git", "-C", self.agent_project, "diff", "--cached", "--name-only"],
+                                 capture_output=True, text=True, check=True).stdout
+        self.assertEqual(cached.strip(), "")
+
+    def test_unstage_leaves_files_with_nothing_staged_alone(self):
+        result = self.call({"files": ["src/old.js"]}, "unstage_files")
+        self.assertFalse(result["isError"], result)
+        self.assertIn("nothing staged", result["content"][0]["text"])
+
+    def test_unstage_refuses_paths_outside_the_work_tree(self):
+        with open(os.path.join(self.tmp.name, "outside.txt"), "w") as fh:
+            fh.write("x\n")
+        result = self.call({"files": [
+            "../outside.txt",
+            os.path.join(self.agent_project, "src", "old.js"),
+            ".git/config",
+            "src",
+        ]}, "unstage_files")
+        self.assertFalse(result["isError"], result)
+        text = result["content"][0]["text"]
+        self.assertIn("outside the work tree", text)
+        self.assertIn("absolute path", text)
+        self.assertIn("inside .git", text)
+        self.assertIn("a directory, not a file", text)
+
+    def test_unstage_other_project_open_in_phpstorm(self):
+        self.call({"files": ["src/new.js"], "changeListName": "c", "projectPath": self.other})
+        result = self.call({"files": ["src/new.js"], "projectPath": self.other}, "unstage_files")
+        self.assertFalse(result["isError"], result)
+        self.assertFalse(tracked(self.other, "src/new.js"))
+        self.assertEqual(self.phpstorm.calls[-1][1]["projectPath"], self.other)
+
+    def test_unstage_uses_rm_cached_when_there_is_no_head(self):
+        empty = make_repo(self.tmp.name, "unborn")
+        subprocess.run(["git", "-C", empty, "update-ref", "-d", "HEAD"], capture_output=True)
+        with open(os.path.join(empty, "a.txt"), "w") as fh:
+            fh.write("a\n")
+        git(empty, "add", "a.txt")
+        self.phpstorm.open_projects.append(empty)
+        self.phpstorm.refresh(empty)
+        result = self.call({"files": ["a.txt"], "projectPath": empty}, "unstage_files")
+        self.assertFalse(result["isError"], result)
+        self.assertFalse(tracked(empty, "a.txt"))
+        self.assertTrue(os.path.exists(os.path.join(empty, "a.txt")))
 
 
 if __name__ == "__main__":

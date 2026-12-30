@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -I
-"""changelist-mcp-server: MCP server with one tool, move_to_changelist.
+"""changelist-mcp-server: MCP server with the changelist tools move_to_changelist
+and unstage_files.
 
 Started by the agent provisioner changelist-mcp outside the klod sandbox:
 
@@ -44,6 +45,15 @@ returns PhpStorm's answer followed by a line that names the added files.
 The request is an error when a requested file is not in the target
 changeset after the move.
 
+unstage_files(files, projectPath?) takes the changes of <files> out of the
+Git index of the project (git reset HEAD -- <file>, or git rm --cached when
+there is no HEAD yet) and refreshes PhpStorm. It never changes or deletes the
+working tree: a new file becomes untracked, a modified file keeps its changes.
+It refuses absolute paths, paths outside the work tree, paths inside .git and
+directories, and leaves files with nothing staged alone. This replaces
+PhpStorm's Rollback Changes dialog when a staged file must leave the changelist
+and the index.
+
 The server exits when the process <parent-pid> no longer runs.
 """
 
@@ -61,44 +71,75 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PROTOCOL = "2025-06-18"
 
-TOOL = {
-    "name": "move_to_changelist",
-    "description": (
-        "Moves the changes of the given files into a PhpStorm changelist of "
-        "a project open in PhpStorm: projectPath, or the agent project when "
-        "projectPath is absent. New files (untracked, not ignored) among them "
-        "are put under version control first, as part of this request; "
-        "tracked files are not staged. Use this tool instead of PhpStorm's "
-        "move_changes_to_changelist when the files include new files."
-    ),
-    "inputSchema": {
-        "type": "object",
-        "properties": {
-            "files": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "Project-relative paths of the files whose changes to move",
+TOOLS = [
+    {
+        "name": "move_to_changelist",
+        "description": (
+            "Moves the changes of the given files into a PhpStorm changelist of "
+            "a project open in PhpStorm: projectPath, or the agent project when "
+            "projectPath is absent. New files (untracked, not ignored) among them "
+            "are put under version control first, as part of this request; "
+            "tracked files are not staged. Use this tool instead of PhpStorm's "
+            "move_changes_to_changelist when the files include new files."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Project-relative paths of the files whose changes to move",
+                },
+                "changeListName": {"type": "string", "description": "Name of the target changelist"},
+                "createIfMissing": {
+                    "type": "boolean",
+                    "description": "Whether to create the target changelist when it does not exist (default true)",
+                },
+                "comment": {
+                    "type": "string",
+                    "description": "Optional description applied when the changelist is created by this call",
+                },
+                "projectPath": {
+                    "type": "string",
+                    "description": (
+                        "Absolute path of a project open in PhpStorm; files are relative to it. "
+                        "Default: the agent project."
+                    ),
+                },
             },
-            "changeListName": {"type": "string", "description": "Name of the target changelist"},
-            "createIfMissing": {
-                "type": "boolean",
-                "description": "Whether to create the target changelist when it does not exist (default true)",
-            },
-            "comment": {
-                "type": "string",
-                "description": "Optional description applied when the changelist is created by this call",
-            },
-            "projectPath": {
-                "type": "string",
-                "description": (
-                    "Absolute path of a project open in PhpStorm; files are relative to it. "
-                    "Default: the agent project."
-                ),
-            },
+            "required": ["files", "changeListName"],
         },
-        "required": ["files", "changeListName"],
     },
-}
+    {
+        "name": "unstage_files",
+        "description": (
+            "Unstages the given files in the Git index of a project open in "
+            "PhpStorm: projectPath, or the agent project when projectPath is absent. "
+            "A new file becomes untracked again; a modified file keeps its working "
+            "tree changes; nothing on disk is changed or deleted. PhpStorm is "
+            "refreshed afterwards. Use this instead of PhpStorm's Rollback Changes "
+            "dialog when a staged file must leave the changelist and the index."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Project-relative paths of the files to unstage",
+                },
+                "projectPath": {
+                    "type": "string",
+                    "description": (
+                        "Absolute path of a project open in PhpStorm; files are relative to it. "
+                        "Default: the agent project."
+                    ),
+                },
+            },
+            "required": ["files"],
+        },
+    },
+]
 
 
 def log(msg):
@@ -326,6 +367,88 @@ def move_to_changelist(project, phpstorm, args, refresh_timeout):
     return {"content": content, "isError": bool(result.get("isError")) or bool(outside)}
 
 
+def unstage_files(project, phpstorm, args):
+    """Unstages the given files in the Git index (git reset), keeping the
+    working tree. A new file becomes untracked again; a modified file keeps
+    its changes. Refreshes PhpStorm so the changelists drop newly untracked
+    files."""
+    files = args.get("files")
+    if not isinstance(files, list) or not files or not all(isinstance(f, str) and f for f in files):
+        return tool_error("files must be a non-empty list of paths")
+    requested = args.get("projectPath")
+    if requested is not None:
+        if not isinstance(requested, str) or not os.path.isabs(requested):
+            return tool_error("projectPath must be an absolute path")
+        if not os.path.isdir(requested):
+            return tool_error(f"projectPath {requested} is not a directory")
+        project = requested
+    given = project
+    try:
+        project, text = phpstorm_project_path(phpstorm, given)
+    except PHPSTORM_ERRORS as e:
+        return tool_error(f"cannot ask PhpStorm whether {given} is open: {e}")
+    if project is None:
+        return tool_error(f"projectPath {given} is not open in PhpStorm, "
+                          f"as given or with symlinks resolved: {text}")
+
+    r = git(project, "rev-parse", "--show-toplevel")
+    if r.returncode != 0:
+        return tool_error(f"{project} is not a Git repository: {' '.join(r.stderr.split())}")
+    top = os.path.realpath(r.stdout.strip())
+    git_dir = os.path.join(top, ".git")
+
+    unstaged, skipped, failed = [], [], []
+    for f in files:
+        if os.path.isabs(f):
+            skipped.append(f"{f} (absolute path)")
+            continue
+        real = os.path.realpath(os.path.join(project, f))
+        if real == top or not real.startswith(top + os.sep):
+            skipped.append(f"{f} (outside the work tree)")
+            continue
+        if real == git_dir or real.startswith(git_dir + os.sep):
+            skipped.append(f"{f} (inside .git)")
+            continue
+        if os.path.isdir(real):
+            skipped.append(f"{f} (a directory, not a file)")
+            continue
+        staged = git(top, "diff", "--cached", "--name-only", "--", real)
+        if staged.returncode != 0:
+            failed.append(f"{f} (git diff failed: {' '.join(staged.stderr.split())})")
+            continue
+        if not staged.stdout.strip():
+            skipped.append(f"{f} (nothing staged)")
+            continue
+        if git(top, "rev-parse", "--verify", "--quiet", "HEAD").returncode == 0:
+            reset = git(top, "reset", "-q", "HEAD", "--", real)
+        else:
+            reset = git(top, "rm", "-q", "--cached", "--ignore-unmatch", "--", real)
+        if reset.returncode == 0:
+            unstaged.append(f)
+        else:
+            failed.append(f"{f} (git reset failed: {' '.join(reset.stderr.split())})")
+
+    refresh_error = None
+    if unstaged:
+        try:
+            phpstorm.call("invoke_ide_action", {"actionId": REFRESH_ACTION, "projectPath": project})
+        except PHPSTORM_ERRORS as e:
+            refresh_error = str(e)
+
+    report = []
+    if unstaged:
+        report.append("unstaged: " + ", ".join(unstaged))
+    if skipped:
+        report.append("left alone: " + ", ".join(skipped))
+    if failed:
+        report.append("failed: " + ", ".join(failed))
+    if refresh_error:
+        report.append(f"PhpStorm refresh failed after unstaging: {refresh_error}")
+    text = "changelist-mcp: " + ("; ".join(report) if report else "nothing to do")
+    log(text)
+    return {"content": [{"type": "text", "text": text}], "isError": bool(failed)}
+
+
 def tool_error(text):
     return {"content": [{"type": "text", "text": text}], "isError": True}
 
@@ -374,13 +497,20 @@ def make_handler(key, project, phpstorm, refresh_timeout):
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": [TOOL]}
+                result = {"tools": TOOLS}
             elif method == "tools/call":
                 params = msg.get("params") or {}
-                if params.get("name") != TOOL["name"]:
+                handlers = {
+                    "move_to_changelist":
+                        lambda a: move_to_changelist(project, phpstorm, a, refresh_timeout),
+                    "unstage_files":
+                        lambda a: unstage_files(project, phpstorm, a),
+                }
+                handler = handlers.get(params.get("name"))
+                if handler is None:
                     return self._send(200, {"jsonrpc": "2.0", "id": mid,
                                             "error": {"code": -32602, "message": f"unknown tool {params.get('name')}"}})
-                result = move_to_changelist(project, phpstorm, params.get("arguments") or {}, refresh_timeout)
+                result = handler(params.get("arguments") or {})
             else:
                 return self._send(200, {"jsonrpc": "2.0", "id": mid,
                                         "error": {"code": -32601, "message": f"unknown method {method}"}})
