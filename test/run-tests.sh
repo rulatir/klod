@@ -562,6 +562,20 @@ out=$("$KLOD" --git-read-only --run "$D" -- true 2>&1); rc=$?
 [[ $rc == 1 && "$out" == *"is not in a Git repository"* ]] \
   && ok "--git-read-only stops when the project is not in a Git repository" \
   || nope "--git-read-only stops when the project is not in a Git repository" "exit $rc: $out"
+
+# A federation member's repository gets the same read-only rule.
+D=$(git_fixture)
+P=$(git_fixture)
+out=$("$KLOD" --git-read-only --federation "$P" --print-profile "$D" 2>&1)
+[[ "$out" == *"deny \"$D/.git{,/,/**}\" wl,"* \
+   && "$out" == *"deny \"$P/.git{,/,/**}\" wl,"* ]] \
+  && ok "--git-read-only --print-profile denies writes in the primary's and a federation member's Git directory" \
+  || nope "--git-read-only --print-profile denies writes in the primary's and a federation member's Git directory" "$out"
+out=$("$KLOD" --git-read-only --federation "$P" --run "$D" -- bash -c "cd '$P' && $git_probe" 2>/dev/null)
+w=" ${out#*write: }"
+[[ "$out" == "read: 0 0 0 | write: "* && "$w" != *" 0 "* ]] \
+  && ok "--git-read-only --federation: ten commands that change a member's repository fail" \
+  || nope "--git-read-only --federation: ten commands that change a member's repository fail" "$out"
 echo
 
 # --exec-layer stacks a layer profile onto the sandbox profile: the exec rule

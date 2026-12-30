@@ -37,10 +37,11 @@
 # /run/docker.sock. The socket need not exist when klod starts.
 #
 # klod --git-read-only ... adds a rule that denies writing under the Git
-# directory of <project-dir>'s repository. Inside the sandbox, commands that
-# read the repository work (git status, diff, log, show) and commands that
-# change it fail (git add, reset, commit, checkout, stash, branch, config).
-# klod stops when <project-dir> is not in a Git repository.
+# directory of <project-dir>'s repository and of every --federation member's
+# repository. Inside the sandbox, commands that read the repository work (git
+# status, diff, log, show) and commands that change it fail (git add, reset,
+# commit, checkout, stash, branch, config). klod stops when <project-dir> is
+# not in a Git repository.
 #
 # The profile's deny rules come in named groups: deny-list (the .agentsdeny
 # entries without a prefix and --deny), agent-only (the .agentsdeny entries
@@ -320,25 +321,35 @@ for spec in "${EXEC_LAYERS[@]}"; do
 done
 
 # --git-read-only and layers that apply it: the paths that hold the
-# repository's state. The common directory has the objects, refs, index and
-# config; in a linked worktree <project-dir>/.git is a file that names the
-# worktree's own directory inside the common directory. klod resolves them
-# whenever any profile of the sandbox applies git-read-only.
+# repository's state, for the primary project and every federation member.
+# The common directory has the objects, refs, index and config; in a linked
+# worktree <project-dir>/.git is a file that names the worktree's own
+# directory inside the common directory. klod resolves them whenever any
+# profile of the sandbox applies git-read-only.
 GIT_RO_PATHS=()
 NEED_GIT_RO=no
 [[ " ${ROOT_GROUPS[*]} " == *" git-read-only "* ]] && NEED_GIT_RO=yes
 for groups in "${LAYER_GROUPS[@]}"; do
   [[ " $groups " == *" git-read-only "* ]] && NEED_GIT_RO=yes
 done
+# add_git_ro_paths <project-dir>: appends the Git paths of its repository to
+# GIT_RO_PATHS; returns 1 when it is not a Git repository.
+add_git_ro_paths() {
+  local dir="$1" common top p resolved
+  common=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+  top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || top=""
+  for p in "$common" ${top:+"$top/.git"}; do
+    resolved="$(realpath -m -- "$p")"
+    [[ " ${GIT_RO_PATHS[*]} " == *" $resolved "* ]] || GIT_RO_PATHS+=("$resolved")
+  done
+}
 if [[ $NEED_GIT_RO == yes ]]; then
   why="--exec-layer"
   [[ $GIT_READ_ONLY == yes ]] && why="--git-read-only"
-  git_common=$(git -C "$PROJECT_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) \
+  add_git_ro_paths "$PROJECT_DIR" \
     || die "$why: $PROJECT_DIR is not in a Git repository; no shell started"
-  git_top=$(git -C "$PROJECT_DIR" rev-parse --show-toplevel 2>/dev/null) || git_top=""
-  for p in "$git_common" ${git_top:+"$git_top/.git"}; do
-    resolved="$(realpath -m -- "$p")"
-    [[ " ${GIT_RO_PATHS[*]} " == *" $resolved "* ]] || GIT_RO_PATHS+=("$resolved")
+  for root_dir in "${FEDERATION_ROOTS[@]}"; do
+    add_git_ro_paths "$root_dir" || true
   done
 fi
 

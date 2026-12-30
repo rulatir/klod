@@ -1367,6 +1367,14 @@ EOF
   [[ "$out" == "p=q=f=end" ]] \
     && ok "federation blocks the primary's and peer's secrets and the federation file inside" \
     || nope "federation blocks the primary's and peer's secrets and the federation file inside" "$out"
+  # git = read applies to every federation member's repository too.
+  git -C "$FD/primary" init -q
+  git -C "$FD/peer" init -q
+  out=$(run_agent "$FD/primary" $'command = bash -c\nklod = yes\ngit = read\nfederation = ../.agentfederation' \
+    "git -C '$FD/peer' config klodtest.key v >/dev/null 2>&1; echo \"peer-config=\$?\"" | tail -n 1)
+  [[ "$out" == "peer-config="* && "$out" != "peer-config=0" ]] \
+    && ok "federation: git = read also makes a member's repository read-only" \
+    || nope "federation: git = read also makes a member's repository read-only" "$out"
 fi
 expect "git = read with klod = no stops" 1 "git = read needs klod = yes" \
   "$D" $'command = true\nklod = no\ngit = read'

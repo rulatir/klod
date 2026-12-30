@@ -10,7 +10,7 @@ denials in named rule groups:
 - `agent-only`: the `.agentsdeny` entries written with the prefix
   `agent-only:`.
 - `git-read-only`: the Git repository state that `--git-read-only` makes
-  read-only.
+  read-only, for the primary project and every federation member.
 
 The sandbox profile always applies `deny-list`, and it applies
 `git-read-only` when the flag is given.
